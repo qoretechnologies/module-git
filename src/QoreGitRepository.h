@@ -61,6 +61,25 @@ private:
     //! Builds a tree from the virtual tree map, handling nested directories
     DLLLOCAL int buildTreeFromVirtualTree(git_oid* tree_oid, ExceptionSink* xsink);
 
+    //! Checks the file-system policy of the caller before the repository is written
+    /** All access modes are needed on the working tree, the git directory and the common directory, which can be in
+        different places. m_lock must be held.
+
+        @return true if the operation is permitted, false with an exception raised otherwise
+    */
+    DLLLOCAL bool checkWriteAccess(ExceptionSink* xsink);
+
+    //! Checks the file-system policy for the files of the working tree that a checkout of a commit changes
+    /** @param err the exception code for an error of libgit2
+    */
+    DLLLOCAL bool checkTreeChangeAccess(git_commit* target, const char* err, ExceptionSink* xsink);
+
+    //! Checks the file-system policy for the files of the working tree that applying the newest stash changes
+    DLLLOCAL bool checkStashAccess(ExceptionSink* xsink);
+
+    //! Checks the file-system policy for the files of a difference
+    DLLLOCAL bool checkDiffAccess(QoreSandboxManager* sm, git_diff* diff, ExceptionSink* xsink);
+
     //! Populates m_virtual_tree from a git_tree (recursive)
     DLLLOCAL int populateVirtualTreeFromGitTree(const git_tree* tree, const std::string& prefix,
                                                 ExceptionSink* xsink);

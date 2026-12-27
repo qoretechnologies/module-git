@@ -211,6 +211,27 @@ printf("HEAD: %s\n", repo.headCommitId());
     Both modes share the virtual filesystem API (@ref writeFile(), @ref readFile(),
     @ref deleteFile(), @ref listFiles()) for manipulating file content.
 
+    @section gitrepository_access File-System Policy
+    When a @ref Qore::SandboxManager "SandboxManager" is active, a disk-backed repository is used as the file-system
+    policy of the calling code allows:
+    - opening a repository needs the right to read its working tree, its git directory, the common directory of a
+      linked working tree and the object directories of its alternates, wherever they are; a repository that is open
+      can be read
+    - every operation that writes needs the rights to read, write, create and delete in the working tree, the git
+      directory and the common directory: @ref add(), @ref addRemote(), @ref checkout(), @ref commit(),
+      @ref configSet(), @ref createBranch(), @ref createTag(), @ref deleteBranch(), @ref deleteFile(),
+      @ref deleteTag(), @ref fetch(), @ref merge(), @ref pull(), @ref push(), @ref removeRemote(), @ref stash(),
+      @ref stashPop(), @ref unstage(), @ref writeFile() and @ref writeFileString(); @ref init() needs the rights to
+      write and create, and all of them for a repository that is there already
+    - symbolic links in these directories count with the place that they lead to; the \c hooks, \c lfs, \c modules and
+      \c worktrees directories are not used
+    - @ref checkout(), a fast-forward @ref merge(), @ref stash() and @ref stashPop() also need these rights for each
+      file that they change, and @ref add() needs the right to read the file
+
+    The policy is that of the code that makes the call, also with a repository object that it was lent. An operation
+    that is not allowed raises \c FILESYSTEM-ACCESS-DENIED before anything is changed. The temporary directory of a
+    virtual repository is not subject to the policy.
+
     @since git 1.0
 */
 qclass GitRepository [arg=QoreGitRepository* repo; ns=Qore::Git; dom=FILESYSTEM,NETWORK; flags=final];
@@ -224,6 +245,7 @@ GitRepository repo("/path/to/repo");
     @param path the path to the git repository (or any path within the working directory)
 
     @throw GIT-REPOSITORY-OPEN-ERROR failed to open repository
+    @throw FILESYSTEM-ACCESS-DENIED a part of the repository may not be read; see @ref gitrepository_access
 */
 GitRepository::constructor(string path) [flags=NAMED_ARGS] {
     ReferenceHolder<QoreGitRepository> repo(new QoreGitRepository(path->c_str(), xsink), xsink);
@@ -245,6 +267,7 @@ GitRepository repo = GitRepository::init("/path/to/new/repo");
     @return a new GitRepository object
 
     @throw GIT-REPOSITORY-INIT-ERROR failed to initialize repository
+    @throw FILESYSTEM-ACCESS-DENIED the place may not be written; see @ref gitrepository_access
 */
 static GitRepository GitRepository::init(string path, *bool bare) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     ReferenceHolder<QoreGitRepository> repo(new QoreGitRepository(path->c_str(), bare, xsink), xsink);

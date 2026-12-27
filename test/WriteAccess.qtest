@@ -1,0 +1,577 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*  WriteAccess.qtest Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+%modern
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires git >= 1.0
+%requires FsUtil
+%requires QUnit
+%requires Util
+
+%exec-class WriteAccessTest
+
+#! Tests that every operation that writes needs the rights to write, create and delete in all places of a repository
+/** The working tree, the git directory and the common directory of a repository can be in different places, and its
+    entries can be symbolic links. Reading needs the right to read in all of them. An operation that is refused changes
+    nothing.
+*/
+class WriteAccessTest inherits QUnit::Test {
+    private {
+        const Modes = {"ast": EM_AST, "ir": EM_IR, "jit": EM_JIT, "tiered": EM_TIERED};
+
+        #! the operations; each one works on a repository made by makeRepo()
+        const Writers = {
+            "add": "repo.add('new.txt');",
+            "unstage": "repo.unstage('file.txt');",
+            "writeFile": "repo.writeFile('w.bin', <0102>);",
+            "writeFileString": "repo.writeFileString('d/w.txt', 'w');",
+            "deleteFile": "repo.deleteFile('file.txt');",
+            "commit": "repo.commit('empty');",
+            "configSet": "repo.configSet('test.key', 'value');",
+            "createBranch": "repo.createBranch('made');",
+            "deleteBranch": "repo.deleteBranch('ahead');",
+            "checkout": "repo.checkout('ahead');",
+            "createTag": "repo.createTag('light');",
+            "createTag with a message": "repo.createTag('annotated', 'message');",
+            "deleteTag": "repo.deleteTag('tag');",
+            "addRemote": "repo.addRemote('other', REMOTE);",
+            "removeRemote": "repo.removeRemote('origin');",
+            "fetch": "repo.fetch('origin');",
+            "push": "repo.push('bare', 'refs/heads/ahead:refs/heads/' + replace(repo.workdir(), '/', '-').substr(1, -1));",
+            "stash": "repo.stash('stash');",
+            "merge": "repo.merge('ahead');",
+            "merge without a commit": "repo.merge('side', {'no_commit': True});",
+            "merge side": "repo.merge('side');",
+            "pull": "repo.pull('origin');",
+        };
+
+        const Readers = "
+            assert_eq('v1', repo.readFileString('file.txt'));
+            assert_eq(True, repo.fileExists('file.txt'));
+            assert_eq(('changed.txt', 'file.txt'), sort(repo.listFiles()));
+            assert_eq(True, repo.path().val());
+            assert_eq(True, repo.workdir().val());
+            assert_eq(False, repo.isBare());
+            assert_eq(False, repo.isEmpty());
+            assert_eq(True, repo.headCommitId().val());
+            assert_eq(True, repo.status().val());
+            assert_eq('Test', repo.configGet('user.name'));
+            assert_eq(True, inlist('ahead', repo.branches()));
+            assert_eq('main', repo.currentBranch());
+            assert_eq(('tag',), repo.tags());
+            assert_eq(True, repo.diff('main', 'ahead').val());
+            assert_eq(True, repo.diffPatch('main', 'ahead').val());
+            assert_eq(True, repo.diffStats('main', 'ahead').val());
+            assert_eq(1, repo.log().size());
+            assert_eq(True, repo.lookupCommit('ahead').val());
+            assert_eq(True, repo.state().val());
+            assert_eq(True, repo.blame('file.txt').val());
+            assert_eq((), repo.stashList());
+        ";
+    }
+
+    private {
+        #! the directory of the test
+        string dir;
+        #! a remote that can be read, and a bare one that can be written
+        string remote;
+        string bare;
+        int n;
+    }
+
+    constructor() : QUnit::Test("WriteAccess", "1.0", \ARGV) {
+        dir = make_tmp_dir("git-write-access-");
+        map mkdir(dir + "/" + $1), ("allowed", "ro", "denied");
+        remote = makeRepo("allowed", "remote");
+        bare = dir + "/allowed/bare.git";
+        Git::GitRepository::init(bare, True);
+
+        foreach string mode in (keys Modes) {
+            string m = mode;
+            addTestCase("places of a repository, " + m, sub () { placesTest(m); });
+        }
+        addTestCase("rights", \rightsTest());
+        addTestCase("links in the git directory", \gitLinkTest());
+        addTestCase("rules for files of the working tree", \fileRuleTest());
+        addTestCase("untracked files of a stash", \untrackedTest());
+        addTestCase("a file through a linked directory", \addTest());
+        addTestCase("init", \initTest());
+        addTestCase("repositories that are not on disk", \virtualTest());
+        set_return_value(main());
+    }
+
+    destructor() {
+        if (dir) {
+            remove_tree(dir);
+        }
+    }
+
+    private static write_file(string path, data content) {
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(content);
+    }
+
+    #! everything below a directory: the content of files and the targets of links
+    private static hash<string, string> picture(string path, string prefix = "") {
+        hash<string, string> h();
+        Dir d();
+        d.chdir(path);
+        foreach string name in (d.list()) {
+            string p = path + "/" + name;
+            if (is_link(p)) {
+                h{prefix + name} = "link " + readlink(p);
+            } else if (is_dir(p)) {
+                h{prefix + name} = "directory";
+                h += picture(p, prefix + name + "/");
+            } else {
+                h{prefix + name} = SHA256(File::readBinaryFile(p));
+            }
+        }
+        return h;
+    }
+
+    #! makes a repository with branches, a tag, remotes and changes in its working tree
+    private string makeRepo(string place, *string name) {
+        string path = sprintf("%s/%s/%s", dir, place, name ?? ("repo-" + ++n));
+        Git::GitRepository repo = Git::GitRepository::init(path);
+        write_file(path + "/.git/HEAD", "ref: refs/heads/main\n");
+        repo.configSet("user.name", "Test");
+        repo.configSet("user.email", "test@example.com");
+        repo.writeFileString("file.txt", "v1");
+        repo.writeFileString("changed.txt", "same");
+        repo.commit("initial");
+        repo.createTag("tag");
+        # one branch that is ahead, and one that a merge is needed for after a commit on main
+        repo.createBranch("ahead");
+        repo.checkout("ahead");
+        repo.writeFileString("file.txt", "v2");
+        repo.commit("ahead");
+        repo.checkout("main");
+        repo.createBranch("side");
+        if (remote) {
+            repo.addRemote("origin", remote);
+            repo.addRemote("bare", bare);
+            write_file(path + "/new.txt", "new");
+        }
+        return path;
+    }
+
+    #! moves the git directory of a repository to another place
+    private string separate(string path, string place) {
+        string gitdir = sprintf("%s/%s/gitdir-%d", dir, place, ++n);
+        rename(path + "/.git", gitdir);
+        write_file(path + "/.git", "gitdir: " + gitdir + "\n");
+        return gitdir;
+    }
+
+    #! makes a linked working tree of a repository
+    /** @param own the place of the git directory of the working tree; in the repository if it is not given
+    */
+    private string linkedTree(string path, string place, *string own) {
+        string tree = sprintf("%s/%s/tree-%d", dir, place, ++n);
+        string gitdir = own ? sprintf("%s/%s/own-%d", dir, own, n) : path + "/.git/worktrees/w";
+        if (!own) {
+            mkdir(path + "/.git/worktrees");
+        }
+        mkdir(gitdir);
+        mkdir(tree);
+        write_file(tree + "/.git", "gitdir: " + gitdir + "\n");
+        write_file(gitdir + "/gitdir", tree + "/.git\n");
+        write_file(gitdir + "/commondir", path + "/.git\n");
+        write_file(gitdir + "/HEAD", "ref: refs/heads/main\n");
+        write_file(gitdir + "/index", File::readBinaryFile(path + "/.git/index"));
+        map write_file(tree + "/" + $1.key, $1.value),
+            {"file.txt": "v1", "changed.txt": "same", "new.txt": "new"}.pairIterator();
+        return tree;
+    }
+
+    #! returns a sandboxed Program with a function for each operation
+    private Program getProgram(string mode = "tiered", *hash<string, int> rules, *softlist<string> denied) {
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(False);
+        map sm.addFilesystemAllowedPath($1.key, $1.value),
+            (rules ?? {dir + "/allowed": QSEC_ALL, dir + "/ro": QSEC_READ}).pairIterator();
+        map sm.addFilesystemDeniedPath($1), denied;
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        p.setExecMode(Modes{mode});
+        string src = "%modern\n%requires git\n"
+            "Git::GitRepository sub open(string path) { return new Git::GitRepository(path); }\n"
+            "Git::GitRepository sub init(string path, bool bare) { return Git::GitRepository::init(path, bare); }\n"
+            "sub assert_eq(auto exp, auto val) { if (exp != val) { throw 'DIFFERENT', sprintf('%y %y', exp, val); } }\n"
+            "sub read(Git::GitRepository repo) {" + Readers + "}\n"
+            "sub pop(Git::GitRepository repo) { repo.stashPop(); }\n"
+            "sub add(Git::GitRepository repo, string name) { repo.add(name); }\n"
+            "sub virtual() { Git::GitRepository repo = Git::GitRepository::createVirtual();"
+            "    repo.writeFileString('a', 'a'); repo.commit('a'); repo.createBranch('b'); repo.checkout('b');"
+            "    repo.addRemote('r', '" + remote + "'); repo.fetch('r'); repo.deleteFile('a'); }\n";
+        foreach hash<auto> w in (Writers.pairIterator()) {
+            string code = replace(w.value, "REMOTE", "'" + remote + "'");
+            src += sprintf("sub %s(Git::GitRepository repo) { %s }\n", writer(w.key), code);
+        }
+        p.parse(src, "sandbox");
+        return p;
+    }
+
+    private static string writer(string name) {
+        return "w_" + replace(name, " ", "_");
+    }
+
+    #! every writer is refused and changes nothing
+    private refused(Program p, string path, string what) {
+        hash<string, string> before = picture(dir);
+        # as opened by the sandboxed code, and lent to it
+        foreach Git::GitRepository repo in (p.callFunction("open", path), new Git::GitRepository(path)) {
+            p.callFunction("read", repo);
+            foreach string name in (keys Writers) {
+                assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), (writer(name), repo),
+                    what + ": " + name);
+            }
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("pop", repo), what + ": stashPop");
+        }
+        assertEq(before, picture(dir), what + ": nothing changed");
+    }
+
+    #! every writer works, each with a repository of its own
+    private permitted(Program p, code make, string what) {
+        foreach string name in (keys Writers) {
+            string path = make();
+            hash<string, string> before = picture(dir);
+            Git::GitRepository repo = p.callFunction("open", path);
+            p.callFunction("read", repo);
+            if (name == "merge side") {
+                (new Git::GitRepository(path)).writeFileString("main.txt", "main");
+                (new Git::GitRepository(path)).commit("main");
+            } else if (name == "stash") {
+                write_file(path + "/file.txt", "v1 changed");
+            }
+            p.callFunction(writer(name), repo);
+            if (name == "stash") {
+                assertEq("v1", File::readTextFile(path + "/file.txt"), what + ": stash");
+                p.callFunction("pop", repo);
+                assertEq("v1 changed", File::readTextFile(path + "/file.txt"), what + ": stashPop");
+            } else if (name !~ /^merge (without|side)/ && name != "pull") {
+                assertNeq(before, picture(dir), what + ": " + name);
+            }
+        }
+    }
+
+    placesTest(string mode) {
+        Program p = getProgram(mode);
+
+        refused(p, makeRepo("ro"), "all read-only");
+        permitted(p, string sub () { return makeRepo("allowed"); }, "all allowed");
+
+        string path = makeRepo("allowed");
+        separate(path, "ro");
+        refused(p, path, "read-only git directory");
+
+        path = makeRepo("ro");
+        separate(path, "allowed");
+        refused(p, path, "read-only working tree");
+
+        permitted(p, string sub () {
+            string rv = makeRepo("allowed");
+            separate(rv, "allowed");
+            return rv;
+        }, "git directory in another place");
+
+        refused(p, linkedTree(makeRepo("ro"), "allowed"), "linked working tree of a read-only repository");
+        refused(p, linkedTree(makeRepo("allowed"), "ro"), "read-only linked working tree");
+        refused(p, linkedTree(makeRepo("ro"), "allowed", "allowed"), "read-only common directory");
+        refused(p, linkedTree(makeRepo("allowed"), "allowed", "ro"), "read-only git directory of a linked tree");
+        permitted(p, string sub () { return linkedTree(makeRepo("allowed"), "allowed"); }, "linked working tree");
+
+        # the place is set by the configuration
+        path = makeRepo("allowed");
+        string tree = makeRepo("ro");
+        (new Git::GitRepository(path)).configSet("core.worktree", tree);
+        refused(p, path, "read-only core.worktree");
+
+        # nothing is opened if a part cannot be read
+        foreach string part in ("git directory", "common directory", "core.worktree", "alternates") {
+            path = makeRepo("allowed");
+            switch (part) {
+                case "git directory":
+                    separate(path, "denied");
+                    break;
+                case "common directory":
+                    path = linkedTree(makeRepo("denied"), "allowed");
+                    break;
+                case "core.worktree":
+                    (new Git::GitRepository(path)).configSet("core.worktree", makeRepo("denied"));
+                    break;
+                case "alternates":
+                    write_file(path + "/.git/objects/info/alternates", makeRepo("denied") + "/.git/objects\n");
+                    break;
+            }
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("open", path), "denied " + part);
+            # code without a sandbox is not restricted
+            assertEq("v1", (new Git::GitRepository(path)).readFileString("file.txt"), "no sandbox: " + part);
+        }
+
+        # the objects of an alternate are only read
+        path = makeRepo("allowed");
+        write_file(path + "/.git/objects/info/alternates", makeRepo("ro") + "/.git/objects\n");
+        p.callFunction(writer("commit"), p.callFunction("open", path));
+        assertEq("empty", trim((new Git::GitRepository(path)).log(1)[0].message), "read-only alternate");
+    }
+
+    rightsTest() {
+        # each right alone is needed
+        foreach hash<auto> right in ({"write": QSEC_WRITE, "create": QSEC_CREATE, "delete": QSEC_DELETE}
+                .pairIterator()) {
+            string path = makeRepo("denied");
+            Program p = getProgram(NOTHING, {path: QSEC_ALL & ~right.value, dir + "/allowed": QSEC_ALL});
+            refused(p, path, "without the right to " + right.key);
+        }
+    }
+
+    gitLinkTest() {
+        Program p = getProgram();
+        foreach string name in ("HEAD", "config", "index", "refs", "refs/heads", "refs/heads/main", "logs",
+                "logs/HEAD", "logs/refs/heads/main", "objects", "objects/pack", "objects/info", "info") {
+            string path = makeRepo("allowed");
+            foreach string place in ("ro", "denied") {
+                string there = sprintf("%s/%s/linked-%d", dir, place, ++n);
+                string here = path + "/.git/" + name;
+                string from = is_link(here) ? readlink(here) : here;
+                if (!is_file(from) && !is_dir(from)) {
+                    mkdir(from);
+                }
+                rename(from, there);
+                if (is_link(here)) {
+                    unlink(here);
+                }
+                symlink(there, here);
+                if (place == "ro") {
+                    refused(p, path, "read-only " + name);
+                } else {
+                    assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("open", path), "denied " + name);
+                }
+            }
+        }
+
+        # rules for single entries, whether they are there or not
+        foreach string name in ("packed-refs", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD") {
+            string path = makeRepo("allowed");
+            if (name == "MERGE_HEAD") {
+                write_file(path + "/.git/" + name, "");
+            }
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \getProgram(NOTHING, NOTHING, path + "/.git/" + name).callFunction(),
+                ("open", path), "denied " + name);
+        }
+
+        # a directory of objects that is made later
+        string path = makeRepo("allowed");
+        mkdir(dir + "/ro/objects");
+        for (int i = 0; i < 256; ++i) {
+            string name = sprintf("%s/.git/objects/%02x", path, i);
+            if (!is_dir(name)) {
+                symlink(dir + "/ro/objects", name);
+            }
+        }
+        refused(p, path, "read-only directories of objects");
+
+        # hooks are not used
+        path = makeRepo("allowed");
+        remove_tree(path + "/.git/hooks");
+        mkdir(dir + "/denied/hooks");
+        symlink(dir + "/denied/hooks", path + "/.git/hooks");
+        p.callFunction(writer("commit"), p.callFunction("open", path));
+        assertEq("empty", trim((new Git::GitRepository(path)).log(1)[0].message), "hooks in another place");
+    }
+
+    fileRuleTest() {
+        # "ahead" changes file.txt and not changed.txt
+        foreach string name in ("checkout", "merge", "stash", "writeFile", "deleteFile", "add") {
+            foreach string denied in ("file.txt", "changed.txt") {
+                string path = makeRepo("allowed");
+                Program p = getProgram(NOTHING, NOTHING, path + "/" + denied);
+                Git::GitRepository repo = p.callFunction("open", path);
+                if (name == "stash") {
+                    write_file(path + "/file.txt", "v1 changed");
+                }
+                hash<string, string> before = picture(path);
+                string func = writer(name);
+                if (denied == "file.txt" && name !~ /writeFile|add/) {
+                    assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), (func, repo), name + ": denied file");
+                    assertEq(before, picture(path), name + ": nothing changed");
+                    assertEq(True, repo.fileExists("file.txt"), name + ": the file is still there");
+                } else {
+                    p.callFunction(func, repo);
+                    assertNeq(before, picture(path), name + ": other file");
+                }
+            }
+        }
+
+        # writeFile() and add() for the file itself
+        foreach string name in ("writeFile", "add") {
+            string path = makeRepo("allowed");
+            Program p = getProgram(NOTHING, NOTHING, path + (name == "add" ? "/new.txt" : "/w.bin"));
+            hash<string, string> before = picture(path);
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), (writer(name), p.callFunction("open", path)),
+                name + ": denied file");
+            assertEq(before, picture(path), name + ": nothing changed");
+        }
+
+        # the file that a stash changes
+        foreach string denied in ("file.txt", "changed.txt") {
+            string path = makeRepo("allowed");
+            write_file(path + "/file.txt", "v1 changed");
+            (new Git::GitRepository(path)).stash("s");
+            Program p = getProgram(NOTHING, NOTHING, path + "/" + denied);
+            Git::GitRepository repo = p.callFunction("open", path);
+            if (denied == "file.txt") {
+                hash<string, string> before = picture(path);
+                assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("pop", repo), "stashPop: denied file");
+                assertEq(before, picture(path), "stashPop: nothing changed");
+            } else {
+                p.callFunction("pop", repo);
+                assertEq("v1 changed", File::readTextFile(path + "/file.txt"), "stashPop: other file");
+            }
+        }
+    }
+
+    #! returns the content of a loose object without its header
+    private static binary readObject(string path, string id) {
+        binary data = uncompress_to_binary(File::readBinaryFile(sprintf("%s/.git/objects/%s/%s", path,
+            id.substr(0, 2), id.substr(2))));
+        return data.substr(data.find(<00>) + 1);
+    }
+
+    #! writes a commit as a loose object; returns its ID
+    private static string writeCommit(string path, string content) {
+        binary data = binary(sprintf("commit %d", content.size())) + <00> + binary(content);
+        string id = SHA1(data);
+        string place = sprintf("%s/.git/objects/%s", path, id.substr(0, 2));
+        if (!is_dir(place)) {
+            mkdir(place);
+        }
+        write_file(place + "/" + id.substr(2), compress(data));
+        return id;
+    }
+
+    untrackedTest() {
+        # git writes untracked files to a commit of their own, the third parent of the stash
+        foreach string denied in ("untracked.txt", "changed.txt") {
+            string path = makeRepo("allowed");
+            Git::GitRepository repo(path);
+            repo.createBranch("files");
+            repo.checkout("files");
+            map repo.deleteFile($1), ("file.txt", "changed.txt");
+            repo.writeFileString("untracked.txt", "untracked");
+            string files = readObject(path, repo.commit("files")).toString();
+            files =~ s/^parent .*\n//m;
+            files = writeCommit(path, files);
+            repo.checkout("main");
+            write_file(path + "/file.txt", "v1 changed");
+            string id = repo.stash("s");
+            string stash = readObject(path, id).toString();
+            stash =~ s/\nauthor /\nparent FILES\nauthor /;
+            stash = writeCommit(path, replace(stash, "FILES", files));
+            write_file(path + "/.git/refs/stash", stash + "\n");
+            string log = path + "/.git/logs/refs/stash";
+            write_file(log, replace(File::readTextFile(log), id, stash));
+
+            Program p = getProgram(NOTHING, NOTHING, path + "/" + denied);
+            hash<string, string> before = picture(path);
+            Git::GitRepository own = p.callFunction("open", path);
+            if (denied == "untracked.txt") {
+                assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("pop", own), "denied untracked file");
+                assertEq(before, picture(path), "nothing changed");
+            } else {
+                p.callFunction("pop", own);
+                assertEq("untracked", File::readTextFile(path + "/untracked.txt"));
+                assertEq("v1 changed", File::readTextFile(path + "/file.txt"));
+            }
+        }
+    }
+
+    addTest() {
+        Program p = getProgram();
+        string path = makeRepo("allowed");
+        mkdir(dir + "/denied/files");
+        write_file(dir + "/denied/files/s", "of another place");
+        symlink(dir + "/denied/files", path + "/link");
+        symlink(dir + "/denied/files/s", path + "/file-link");
+        Git::GitRepository repo = p.callFunction("open", path);
+        hash<string, string> before = picture(path);
+        assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("add", repo, "link/s"));
+        assertEq(before, picture(path), "nothing changed");
+        # of a link, only its target is read
+        p.callFunction("add", repo, "file-link");
+        p.callFunction("add", repo, "link");
+        repo.commit("links");
+        assertEq(dir + "/denied/files/s", repo.readFileString("file-link"));
+        assertEq(dir + "/denied/files", repo.readFileString("link"));
+    }
+
+    initTest() {
+        Program p = getProgram();
+        # a new one
+        p.callFunction("init", dir + "/allowed/new", False);
+        p.callFunction("init", dir + "/allowed/new.git", True);
+        assertTrue(is_dir(dir + "/allowed/new/.git"));
+        # one that is there already
+        p.callFunction("init", makeRepo("allowed"), False);
+
+        list<string> paths = (dir + "/ro/new",);
+        foreach string place in ("ro", "denied") {
+            string path = makeRepo("allowed");
+            separate(path, place);
+            paths += path;
+            path = makeRepo("allowed");
+            rename(path + "/.git", dir + "/" + place + "/init");
+            symlink(dir + "/" + place + "/init", path + "/.git");
+            paths += path;
+            # an empty directory in another place
+            mkdir(dir + "/" + place + "/empty");
+            path = dir + "/allowed/init-" + place;
+            mkdir(path);
+            symlink(dir + "/" + place + "/empty", path + "/.git");
+            paths += path;
+        }
+        hash<string, string> before = picture(dir);
+        foreach string path in (paths) {
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("init", path, False), "init " + path);
+        }
+        assertEq(before, picture(dir), "nothing changed");
+    }
+
+    virtualTest() {
+        # the temporary directory of a virtual repository is not one of the caller
+        Program p = getProgram(NOTHING, {remote: QSEC_READ});
+        p.callFunction("virtual");
+        Git::GitRepository repo = Git::GitRepository::createVirtual();
+        repo.writeFileString("a", "a");
+        p.callFunction(writer("commit"), repo);
+        assertEq("empty", trim(repo.log(1)[0].message));
+    }
+}

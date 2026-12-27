@@ -7,5 +7,8 @@
     - a connection that a host lends to restricted code opens the repository of the URL that the host gave it
     - local and \c file:// remotes are checked against the file-system policy of the sandbox in fetch, push, pull
       and connectRemote()
+    - every operation that writes to a repository needs the rights to read, write, create and delete in its working
+      tree and its git directories, wherever they are; opening it needs the right to read them (see
+      @ref gitrepository_access)
     - repository paths are normalized: \c "." and empty components are removed
 */
