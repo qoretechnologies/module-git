@@ -609,6 +609,106 @@ static bool checkRepositoryAccess(QoreSandboxManager* sm, git_repository* repo, 
         && checkGitDirsAccess(sm, repo, mode, xsink);
 }
 
+//! Returns true if a configuration file can include others
+/** libgit2 reads the files that \c "include" and \c "includeIf" sections name whenever it reads the file, and has no
+    option against it. A section can start anywhere in a line; what only looks like one counts as well.
+*/
+static bool hasIncludeSection(const std::string& content) {
+    for (size_t pos = content.find('['); pos != std::string::npos; pos = content.find('[', pos + 1)) {
+        size_t start = content.find_first_not_of(" \t\r\n", pos + 1);
+        if (start != std::string::npos && !strncasecmp(content.c_str() + start, "include", 7)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+//! Checks that a configuration file, if it exists, does not include others
+static bool checkConfigFile(const std::string& file, ExceptionSink* xsink) {
+    // not blocking: it can be anything
+    int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT || errno == ENOTDIR) {
+            return true;
+        }
+        xsink->raiseErrnoException("GIT-CONFIG-ERROR", errno, "failed to read '%s'", file.c_str());
+        return false;
+    }
+    std::unique_ptr<FILE, int(*)(FILE*)> f(fdopen(fd, "r"), fclose);
+    if (!f) {
+        close(fd);
+        xsink->raiseErrnoException("GIT-CONFIG-ERROR", ENOMEM, "failed to read '%s'", file.c_str());
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+        xsink->raiseException("GIT-CONFIG-ERROR", "'%s' is not a regular file", file.c_str());
+        return false;
+    }
+    std::string content;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f.get())) > 0) {
+        content.append(buf, n);
+    }
+    if (ferror(f.get())) {
+        xsink->raiseException("GIT-CONFIG-ERROR", "failed to read '%s'", file.c_str());
+        return false;
+    }
+    if (hasIncludeSection(content)) {
+        xsink->raiseException("GIT-CONFIG-ERROR", "'%s' includes other configuration files, which is not possible in "
+            "a sandbox", file.c_str());
+        return false;
+    }
+    return true;
+}
+
+//! Checks the configuration file of the repository at a path, if there is one, before libgit2 opens it
+/** libgit2 reads the configuration when it opens a repository
+*/
+static bool checkConfigBeforeOpen(QoreSandboxManager* sm, const char* path, ExceptionSink* xsink) {
+    std::unique_ptr<char, void(*)(void*)> real(realpath(path, nullptr), free);
+    if (!real) {
+        return true;  // nothing there
+    }
+    // only the repository at the path itself, not one above
+    std::string ceiling = real.get();
+    ceiling.resize(std::max<size_t>(ceiling.rfind('/'), 1));
+    git_buf buf = {nullptr, 0, 0};
+    int rc = git_repository_discover(&buf, real.get(), 1, ceiling.c_str());
+    std::string gitdir = rc || !buf.ptr ? "" : buf.ptr;
+    git_buf_dispose(&buf);
+    if (gitdir.empty()) {
+        return true;
+    }
+
+    // the common directory of a linked working tree has the file
+    std::string common = gitdir;
+    std::string file = gitdir + "commondir";
+    if (!sm->filesystem().checkAccess(file.c_str(), QSEC_READ, xsink)) {
+        return false;
+    }
+    {
+        std::unique_ptr<FILE, int(*)(FILE*)> f(fopen(file.c_str(), "re"), fclose);
+        char line[PATH_MAX + 1];
+        if (f && fgets(line, sizeof(line), f.get())) {
+            common = line;
+            common.erase(common.find_last_not_of(" \t\r\n") + 1);
+            if (common.empty() || common[0] != '/') {
+                common.insert(0, gitdir);
+            }
+            common += '/';
+        }
+    }
+    file = common + "config";
+    return sm->filesystem().checkAccess(file.c_str(), QSEC_READ, xsink) && checkConfigFile(file, xsink);
+}
+
+//! Returns true for a configuration variable with the path of a file that libgit2 reads
+static bool isPathConfig(const char* key) {
+    return !strcasecmp(key, "core.excludesfile") || !strcasecmp(key, "core.attributesfile");
+}
+
 //! Checks a local remote repository against the file-system policy of the sandbox
 /** The path of the remote, and the git directory, the common directory and the alternates of the repository that
     libgit2 opens there (see checkGitDirsAccess())
@@ -618,6 +718,9 @@ static bool checkLocalRemoteAccess(QoreSandboxManager* sm, const std::string& pa
         return false;
     }
     // the repository that the local transport opens: a path that is not a repository is refused by libgit2
+    if (!checkConfigBeforeOpen(sm, path.c_str(), xsink)) {
+        return false;
+    }
     git_repository* repo = nullptr;
     if (git_repository_open_ext(&repo, path.c_str(), GIT_REPOSITORY_OPEN_NO_SEARCH, nullptr) < 0) {
         return true;
@@ -639,12 +742,16 @@ static bool checkLocalRemoteAccess(QoreSandboxManager* sm, const std::string& pa
     directory if it is not absolute).  A local path is checked whether it exists or not, and a URL that can be either
     an existing path or a host and path (\c "host:path") is checked as both.
 
+    A repository that has \c core.sshCommand is refused for a host that is reached with SSH: libgit2 can be built to run
+    that command.
+
+    @param repo the repository with the remote
     @param url a URL that libgit2 uses for the operation (see fetch() and push())
     @param push true for a push
 
     @return true if the access is permitted, false with an exception raised otherwise
 */
-static bool checkRemoteAccess(const char* url, bool push, ExceptionSink* xsink) {
+static bool checkRemoteAccess(git_repository* repo, const char* url, bool push, ExceptionSink* xsink) {
     QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
     if (!smh) {
         return true;
@@ -683,6 +790,22 @@ static bool checkRemoteAccess(const char* url, bool push, ExceptionSink* xsink) 
             return false;
         }
     }
+    if (network && !hasPrefixIcase(url, "http://") && !hasPrefixIcase(url, "https://")
+        && !hasPrefixIcase(url, "git://")) {
+        git_config* c = nullptr;
+        git_config_entry* e = nullptr;
+        int rc = git_repository_config_snapshot(&c, repo);
+        std::unique_ptr<git_config, void(*)(git_config*)> cfg(c, git_config_free);
+        if (!rc) {
+            rc = git_config_get_entry(&e, c, "core.sshcommand");
+        }
+        std::unique_ptr<git_config_entry, void(*)(git_config_entry*)> eh(e, git_config_entry_free);
+        if (rc != GIT_ENOTFOUND) {
+            xsink->raiseException("GIT-CONFIG-ERROR", "remote URL '%s': the repository has core.sshCommand, which is "
+                "not possible in a sandbox", url);
+            return false;
+        }
+    }
     return !network || checkNetAccess(url, xsink);
 }
 
@@ -693,14 +816,18 @@ QoreGitRepository::QoreGitRepository(const char* path, ExceptionSink* xsink)
     if (!checkFsAccess(path, QSEC_READ, xsink)) {
         return;
     }
+    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+    m_own_config = static_cast<bool>(smh);
+    if (smh && !checkConfigBeforeOpen(smh.get(), path, xsink)) {
+        return;
+    }
     int rc = git_repository_open(&m_repo, path);
     if (rc < 0) {
         git_raise_exception(xsink, "GIT-REPOSITORY-OPEN-ERROR", rc, "failed to open git repository");
         return;
     }
     // the git directory, the working tree and the objects can be in other places than the path
-    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
-    if (smh && !checkRepositoryAccess(smh.get(), m_repo, QSEC_READ, xsink)) {
+    if (smh && (!checkRepositoryAccess(smh.get(), m_repo, QSEC_READ, xsink) || setOwnConfig(m_repo, xsink))) {
         git_repository_free(m_repo);
         m_repo = nullptr;
     }
@@ -714,6 +841,10 @@ QoreGitRepository::QoreGitRepository(const char* path, bool bare, ExceptionSink*
     {
         QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
         if (smh) {
+            m_own_config = true;
+            if (!checkConfigBeforeOpen(smh.get(), path, xsink)) {
+                return;
+            }
             // a repository that is there already is written, wherever it is
             git_repository* repo = nullptr;
             if ((!bare && !smh->filesystem().checkAccess((std::string(path) + "/.git").c_str(),
@@ -731,6 +862,11 @@ QoreGitRepository::QoreGitRepository(const char* path, bool bare, ExceptionSink*
     int rc = git_repository_init(&m_repo, path, bare ? 1 : 0);
     if (rc < 0) {
         git_raise_exception(xsink, "GIT-REPOSITORY-INIT-ERROR", rc, "failed to initialize git repository");
+        return;
+    }
+    if (m_own_config && setOwnConfig(m_repo, xsink)) {
+        git_repository_free(m_repo);
+        m_repo = nullptr;
     }
 }
 
@@ -740,6 +876,7 @@ QoreGitRepository::QoreGitRepository(bool virtual_mode, ExceptionSink* xsink)
     // refdb live in memory; the working tree is virtual (m_virtual_tree maps paths
     // to blob OIDs). If a remote is later added, migrateToDisk() transparently
     // converts this to a disk-backed temp repo (fetch/push need writepack support).
+    m_own_config = static_cast<bool>(QoreSandboxManagerHelper(QoreSandboxManagerHelper::Policy));
     int rc = git_repository_new(&m_repo);
     if (rc < 0) {
         git_raise_exception(xsink, "GIT-VIRTUAL-ERROR", rc, "failed to create virtual repository");
@@ -851,6 +988,10 @@ int QoreGitRepository::migrateToDisk(ExceptionSink* xsink) {
             }
         }
     } guard(disk_repo, tmpdir);
+
+    if (m_own_config && setOwnConfig(disk_repo, xsink)) {
+        return -1;
+    }
 
     // Copy all objects from the in-memory ODB to the disk ODB
     git_odb* src_odb = nullptr;
@@ -1015,6 +1156,62 @@ void QoreGitRepository::overrideSignatureFromConfig(git_signature*& sig) {
 }
 
 // --- Access Checks ---
+
+int QoreGitRepository::setOwnConfig(git_repository* repo, ExceptionSink* xsink) {
+    git_config* c = nullptr;
+    int rc = git_config_new(&c);
+    std::unique_ptr<git_config, void(*)(git_config*)> cfg(c, git_config_free);
+    if (!rc) {
+        std::string file = std::string(git_repository_commondir(repo)) + "config";
+        rc = git_config_add_file_ondisk(cfg.get(), file.c_str(), GIT_CONFIG_LEVEL_LOCAL, repo, 1);
+    }
+    if (!rc) {
+        rc = git_repository_set_config(repo, cfg.get());  // it retains its own reference
+    }
+    return rc < 0 ? git_raise_exception(xsink, "GIT-CONFIG-ERROR", rc, "failed to read the configuration") : 0;
+}
+
+bool QoreGitRepository::checkOwnConfig(ExceptionSink* xsink) {
+    if (m_in_memory) {
+        return true;  // configSet() has checked it
+    }
+    if (!checkConfigFile(std::string(git_repository_commondir(m_repo)) + "config", xsink)) {
+        return false;
+    }
+    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+    if (const char* workdir = git_repository_workdir(m_repo)) {
+        // read as a configuration file, too
+        std::string file = std::string(workdir) + ".gitmodules";
+        if ((smh && !smh->filesystem().checkAccess(file.c_str(), QSEC_READ, xsink)) || !checkConfigFile(file, xsink)) {
+            return false;
+        }
+    }
+    if (!smh) {
+        return true;
+    }
+    git_config* c = nullptr;
+    int rc = git_repository_config_snapshot(&c, m_repo);
+    std::unique_ptr<git_config, void(*)(git_config*)> cfg(c, git_config_free);
+    for (const char* key : {"core.excludesfile", "core.attributesfile"}) {
+        if (rc) {
+            break;
+        }
+        git_buf buf = {nullptr, 0, 0};
+        rc = git_config_get_path(&buf, cfg.get(), key);
+        std::string path = rc || !buf.ptr ? "" : buf.ptr;
+        git_buf_dispose(&buf);
+        if (rc == GIT_ENOTFOUND) {
+            rc = 0;
+        } else if (!path.empty() && !smh->filesystem().checkAccess(path.c_str(), QSEC_READ, xsink)) {
+            return false;
+        }
+    }
+    if (rc < 0) {
+        git_raise_exception(xsink, "GIT-CONFIG-ERROR", rc, "failed to read the configuration");
+        return false;
+    }
+    return true;
+}
 
 bool QoreGitRepository::checkWriteAccess(ExceptionSink* xsink) {
     // the directory of a virtual repository is the module's own
@@ -1856,6 +2053,20 @@ int QoreGitRepository::configSet(const char* key, const char* value, ExceptionSi
         return -1;
     }
 
+    {
+        QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+        if (smh) {
+            if (!strncasecmp(key, "include", 7)) {
+                xsink->raiseException("GIT-CONFIG-ERROR", "'%s': other configuration files cannot be included in a "
+                    "sandbox", key);
+                return -1;
+            }
+            if (isPathConfig(key) && *value && !smh->filesystem().checkAccess(value, QSEC_READ, xsink)) {
+                return -1;
+            }
+        }
+    }
+
     if (m_in_memory) {
         // pure in-memory mode: keep config in our own map (no disk, and the
         // user's global/system git config is never touched)
@@ -1898,21 +2109,49 @@ QoreStringNode* QoreGitRepository::configGet(const char* key, ExceptionSink* xsi
         return nullptr;
     }
 
+    std::unique_ptr<git_config, void(*)(git_config*)> ch(config, git_config_free);
+
+    // sandboxed code gets what the repository's own file has, also from a repository that it did not open
+    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+    if (smh) {
+        SimpleRefHolder<QoreStringNode> result;
+        git_config_iterator* i = nullptr;
+        rc = git_config_iterator_new(&i, config);
+        std::unique_ptr<git_config_iterator, void(*)(git_config_iterator*)> ih(i, git_config_iterator_free);
+        // the normalized name: the section and the variable are not case-sensitive
+        std::string name = key;
+        size_t first = name.find('.'), last = name.rfind('.');
+        for (size_t c = 0; c < name.size(); ++c) {
+            if (c < first || c > last) {
+                name[c] = tolower(static_cast<unsigned char>(name[c]));
+            }
+        }
+        git_config_entry* entry;
+        while (!rc && !(rc = git_config_next(&entry, i))) {
+            // the last one counts
+            if (name == entry->name && entry->level == GIT_CONFIG_LEVEL_LOCAL && !entry->include_depth) {
+                result = new QoreStringNode(entry->value ? entry->value : "");
+            }
+        }
+        if (rc != GIT_ITEROVER) {
+            git_raise_exception(xsink, "GIT-CONFIG-ERROR", rc, "failed to get config entry");
+            return nullptr;
+        }
+        return result.release();
+    }
+
     git_config_entry* entry = nullptr;
     rc = git_config_get_entry(&entry, config, key);
     if (rc == GIT_ENOTFOUND) {
-        git_config_free(config);
         return nullptr;
     }
     if (rc < 0) {
-        git_config_free(config);
         git_raise_exception(xsink, "GIT-CONFIG-ERROR", rc, "failed to get config entry");
         return nullptr;
     }
 
     QoreStringNode* result = new QoreStringNode(entry->value);
     git_config_entry_free(entry);
-    git_config_free(config);
     return result;
 }
 
@@ -2753,7 +2992,7 @@ int QoreGitRepository::fetch(const char* remote_name, ExceptionSink* xsink) {
 
     // sandbox pre-flight on the URL that libgit2 uses (after the insteadOf rewriting of git_remote_lookup()): the
     // file-system policy for a local repository, the network policy (best-effort) for the resolved remote address
-    if (!checkRemoteAccess(git_remote_url(remote), false, xsink)) {
+    if (!checkRemoteAccess(m_repo, git_remote_url(remote), false, xsink)) {
         git_remote_free(remote);
         return -1;
     }
@@ -2804,8 +3043,8 @@ int QoreGitRepository::push(const char* remote_name, const char* refspec, Except
     // sandbox pre-flight on the URLs that libgit2 uses (after the rewriting of git_remote_lookup()): the push URL,
     // if any, that the transport connects to, and the URL whose repository the local transport writes; the
     // file-system policy for a local repository, the network policy (best-effort) for the resolved remote address
-    if ((git_remote_pushurl(remote) && !checkRemoteAccess(git_remote_pushurl(remote), true, xsink))
-        || !checkRemoteAccess(git_remote_url(remote), true, xsink)) {
+    if ((git_remote_pushurl(remote) && !checkRemoteAccess(m_repo, git_remote_pushurl(remote), true, xsink))
+        || !checkRemoteAccess(m_repo, git_remote_url(remote), true, xsink)) {
         git_remote_free(remote);
         return -1;
     }

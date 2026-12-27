@@ -1,0 +1,364 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*  OwnConfig.qtest Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires git >= 1.0
+%requires FsUtil
+%requires QUnit
+%requires Util
+
+%exec-class OwnConfigTest
+
+#! Tests that sandboxed code uses the configuration file of a repository, and no other one
+class OwnConfigTest inherits QUnit::Test {
+    private {
+        #! what sandboxed code calls
+        const Code = "%modern\n%requires git\n"
+            "Git::GitRepository sub open(string path) { return new Git::GitRepository(path); }\n"
+            "Git::GitRepository sub init(string path) { return Git::GitRepository::init(path); }\n"
+            "Git::GitRepository sub virtual() { return Git::GitRepository::createVirtual(); }\n"
+            "*string sub get(Git::GitRepository repo, string key) { return repo.configGet(key); }\n"
+            "sub set(Git::GitRepository repo, string key, string value) { repo.configSet(key, value); }\n"
+            "auto sub status(Git::GitRepository repo) { return repo.status(); }\n"
+            "sub fetch(Git::GitRepository repo, string name) { repo.fetch(name); }\n"
+            "sub push(Git::GitRepository repo, string name) { repo.push(name); }\n"
+            "sub remote(Git::GitRepository repo, string name, string url) { repo.addRemote(name, url); }\n"
+            "string sub commit(Git::GitRepository repo) { repo.writeFileString('c.txt', 'c'); "
+            "    repo.commit('c'); return repo.log(1)[0].author.name; }\n";
+
+        #! run in a process with another home directory: what the user's configuration has must not be seen
+        const UserScript = "%modern\n%requires git\n"
+            "string path = shift ARGV;\n"
+            "string code_str = shift ARGV;\n"
+            "string sub err(code c) { try { return sprintf('%y', c()); } catch (hash<ExceptionInfo> ex) "
+            "    { return ex.err; } }\n"
+            "SandboxManager sm(); sm.setFilesystemDefaultPolicy(False);\n"
+            "sm.addFilesystemAllowedPath(path, QSEC_ALL);\n"
+            "Program p(PO_NEW_STYLE); p.setSandboxManager(sm); p.parse(code_str, 'sandbox');\n"
+            "Git::GitRepository mine(path);\n"
+            "Git::GitRepository own = p.callFunction('open', path);\n"
+            "Git::GitRepository virt = p.callFunction('virtual');\n"
+            "p.callFunction('remote', virt, 'r', path);\n"
+            "Git::GitRepository made = p.callFunction('init', path + '/made');\n"
+            "map p.callFunction('remote', $1, 'short', 'invented-short:repo'), (virt, made);\n"
+            "map printf('%s=%s;', $1.key, $1.value), {\n"
+            "    'mine': err(auto sub () { return mine.configGet('user.name'); }),\n"
+            "    'lent': err(auto sub () { return p.callFunction('get', mine, 'user.name'); }),\n"
+            "    'own': err(auto sub () { return p.callFunction('get', own, 'user.name'); }),\n"
+            "    'own, trusted caller': err(auto sub () { return own.configGet('user.name'); }),\n"
+            "    'fetch, made': err(auto sub () { p.callFunction('fetch', made, 'short'); return 'fetched'; }),\n"
+            "    'fetch, virtual': err(auto sub () { p.callFunction('fetch', virt, 'short'); return 'fetched'; }),\n"
+            "    'virtual': err(auto sub () { return p.callFunction('get', virt, 'user.name'); }),\n"
+            "    'fetch, own': err(auto sub () { p.callFunction('fetch', own, 'short'); return 'fetched'; }),\n"
+            "    'fetch, mine': err(auto sub () { mine.fetch('short'); return 'fetched'; }),\n"
+            "}.pairIterator();\n";
+    }
+
+    private {
+        string dir;
+        int n;
+    }
+
+    constructor() : QUnit::Test("OwnConfig", "1.0", \ARGV) {
+        dir = make_tmp_dir("git-own-config-");
+        map mkdir(dir + "/" + $1), ("allowed", "outside", "home");
+        write_file(dir + "/outside/inc", "[test]\n\tsecret = invented\n\tboth = outside\n");
+
+        addTestCase("a repository that includes another file", \includeTest());
+        addTestCase("sections that include", \sectionTest());
+        addTestCase("a file that changes after the opening", \changeTest());
+        addTestCase("a repository that was lent", \lentTest());
+        addTestCase("files with patterns", \patternTest());
+        addTestCase("files that are no configuration", \noFileTest());
+        addTestCase("a command for SSH", \sshTest());
+        addTestCase("virtual repositories", \virtualTest());
+        addTestCase("the configuration of the user", \userTest());
+        set_return_value(main());
+    }
+
+    destructor() {
+        if (dir) {
+            remove_tree(dir);
+        }
+    }
+
+    private static write_file(string path, data content) {
+        File f();
+        f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(content);
+        f.close();
+    }
+
+    private static append_file(string path, string content) {
+        File f();
+        f.open2(path, O_APPEND | O_WRONLY);
+        f.write(content);
+        f.close();
+    }
+
+    private Program getProgram(int mode = QSEC_ALL) {
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(False);
+        sm.addFilesystemAllowedPath(dir + "/allowed", mode);
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        p.parse(Code, "sandbox");
+        return p;
+    }
+
+    #! makes a repository with one commit; returns its path
+    private string makeRepo(string config = "") {
+        string path = sprintf("%s/allowed/repo-%d", dir, ++n);
+        Git::GitRepository repo = Git::GitRepository::init(path);
+        write_file(path + "/.git/HEAD", "ref: refs/heads/main\n");
+        repo.configSet("user.name", "Test");
+        repo.configSet("user.email", "test@example.com");
+        repo.configSet("test.Sub.both", "own");
+        repo.configSet("test.both", "own");
+        repo.writeFileString("file.txt", "v1");
+        repo.commit("initial");
+        append_file(path + "/.git/config", config);
+        return path;
+    }
+
+    private string includeSection(string header = "[include]") {
+        return sprintf("%s\n\tpath = %s/outside/inc\n", header, dir);
+    }
+
+    includeTest() {
+        Program p = getProgram();
+        string path = makeRepo(includeSection());
+        # trusted code reads the other file, so there is something to refuse
+        assertEq("invented", new Git::GitRepository(path).configGet("test.secret"));
+        foreach string what in ("open", "init") {
+            assertThrows("GIT-CONFIG-ERROR", "includes other configuration files", p.getCallReference(what), path);
+            # by its git directory
+            assertThrows("GIT-CONFIG-ERROR", "includes other configuration files", p.getCallReference(what),
+                path + "/.git");
+        }
+
+        # a linked working tree, whose configuration is in the common directory
+        string tree = sprintf("%s/allowed/tree-%d", dir, ++n);
+        string gitdir = path + "/.git/worktrees/w";
+        map mkdir($1), (path + "/.git/worktrees", gitdir, tree);
+        write_file(tree + "/.git", "gitdir: " + gitdir + "\n");
+        write_file(gitdir + "/gitdir", tree + "/.git\n");
+        write_file(gitdir + "/commondir", "../..\n");
+        write_file(gitdir + "/HEAD", "ref: refs/heads/main\n");
+        assertEq("invented", new Git::GitRepository(tree).configGet("test.secret"));
+        assertThrows("GIT-CONFIG-ERROR", "includes other configuration files", p.getCallReference("open"), tree);
+
+        # as the remote of another one
+        Git::GitRepository repo = p.callFunction("open", makeRepo());
+        p.callFunction("remote", repo, "r", path);
+        assertThrows("GIT-CONFIG-ERROR", "includes other configuration files", \p.callFunction(), ("fetch", repo, "r"));
+        assertThrows("GIT-CONFIG-ERROR", "includes other configuration files", \p.callFunction(), ("push", repo, "r"));
+
+        # a new repository below it has nothing to do with it
+        mkdir(path + "/below");
+        assertTrue(p.callFunction("init", path + "/below/new").isEmpty());
+        mkdir(path + "/below/none");
+        assertThrows("GIT-REPOSITORY-OPEN-ERROR", p.getCallReference("open"), path + "/below/none");
+    }
+
+    sectionTest() {
+        Program p = getProgram();
+        foreach string header in ("[INCLUDE]", "[include] ; comment", "[other] [include]", "\t[include]",
+                "[includeIf \"gitdir:/\"]", "[IncludeIf \"gitdir:**/.git\"]") {
+            string path = makeRepo(includeSection(header));
+            assertEq("invented", new Git::GitRepository(path).configGet("test.secret"), header);
+            assertThrows("GIT-CONFIG-ERROR", "includes other configuration files", p.getCallReference("open"), path,
+                header);
+        }
+        # other names
+        string path = makeRepo("[test \"include\"]\n\tpath = x\n[exclude]\n\tinclude = y\n");
+        Git::GitRepository repo = p.callFunction("open", path);
+        assertEq("x", p.callFunction("get", repo, "test.include.path"));
+        assertEq("y", p.callFunction("get", repo, "exclude.include"));
+    }
+
+    changeTest() {
+        Program p = getProgram();
+        string path = makeRepo();
+        Git::GitRepository repo = p.callFunction("open", path);
+        assertEq("own", p.callFunction("get", repo, "test.both"));
+        p.callFunction("set", repo, "test.new", "new");
+        assertEq("new", p.callFunction("get", repo, "Test.New"));
+        assertEq("new", new Git::GitRepository(path).configGet("test.new"));
+        assertEq("Test", p.callFunction("commit", repo));
+
+        string config = File::readTextFile(path + "/.git/config");
+        append_file(path + "/.git/config", includeSection());
+        assertThrows("GIT-CONFIG-ERROR", "includes", \p.callFunction(), ("get", repo, "test.both"));
+        assertThrows("GIT-CONFIG-ERROR", "includes", \p.callFunction(), ("set", repo, "test.a", "a"));
+        assertThrows("GIT-CONFIG-ERROR", "includes", \p.callFunction(), ("commit", repo));
+        assertThrows("GIT-CONFIG-ERROR", "includes", \p.callFunction(), ("status", repo));
+        # also for the code that it is given to
+        assertThrows("GIT-CONFIG-ERROR", "includes", \repo.configGet(), "test.both");
+        write_file(path + "/.git/config", config);
+        assertEq("own", p.callFunction("get", repo, "test.both"));
+
+        # read as a configuration file, too
+        write_file(path + "/.gitmodules", includeSection());
+        assertThrows("GIT-CONFIG-ERROR", "includes", \p.callFunction(), ("status", repo));
+        unlink(path + "/.gitmodules");
+        symlink(dir + "/outside/inc", path + "/.gitmodules");
+        assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("status", repo));
+        unlink(path + "/.gitmodules");
+
+        foreach string key in ("include.path", "Include.Path", "includeIf.gitdir:/.path") {
+            assertThrows("GIT-CONFIG-ERROR", "cannot be included", \p.callFunction(),
+                ("set", repo, key, dir + "/outside/inc"));
+        }
+        assertEq(config, File::readTextFile(path + "/.git/config"));
+    }
+
+    lentTest() {
+        Program p = getProgram();
+        Git::GitRepository repo(makeRepo(includeSection()));
+        assertEq("invented", repo.configGet("test.secret"));
+        assertEq("outside", repo.configGet("test.both"));
+        assertNothing(p.callFunction("get", repo, "test.secret"));
+        assertEq("own", p.callFunction("get", repo, "test.both"));
+        assertEq("own", p.callFunction("get", repo, "TEST.Sub.BOTH"));
+        assertNothing(p.callFunction("get", repo, "test.sub.both"));
+        assertThrows("GIT-CONFIG-ERROR", "cannot be included", \p.callFunction(),
+            ("set", repo, "include.path", dir + "/outside/inc"));
+        # the owner's configuration stays usable
+        assertEq({}, p.callFunction("status", repo));
+        assertEq("Test", p.callFunction("commit", repo));
+    }
+
+    patternTest() {
+        Program p = getProgram();
+        write_file(dir + "/outside/patterns", "ignored.txt\n");
+        write_file(dir + "/allowed/patterns", "ignored.txt\n");
+        foreach string key in ("excludesFile", "attributesFile") {
+            string path = makeRepo(sprintf("[core]\n\t%s = %s/outside/patterns\n", key, dir));
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("status", p.callFunction("open", path)), key);
+
+            path = makeRepo(sprintf("[core]\n\t%s = %s/allowed/patterns\n", key, dir));
+            write_file(path + "/ignored.txt", "x");
+            Git::GitRepository repo = p.callFunction("open", path);
+            assertEq(key == "attributesFile", exists p.callFunction("status", repo){"ignored.txt"}, key);
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(),
+                ("set", repo, "core." + key, dir + "/outside/patterns"), key);
+            p.callFunction("set", repo, "core." + key, "");
+            # libgit2 keeps the patterns of an open repository
+            repo = p.callFunction("open", path);
+            assertTrue(exists p.callFunction("status", repo){"ignored.txt"}, key);
+        }
+    }
+
+    noFileTest() {
+        Program p = getProgram();
+        string path = makeRepo();
+        unlink(path + "/.git/config");
+        assertNothing(p.callFunction("get", p.callFunction("open", path), "user.name"));
+
+        # it must not wait for a writer
+        assertEq(0, system("mkfifo " + path + "/.git/config"));
+        assertThrows("GIT-CONFIG-ERROR", "not a regular file", p.getCallReference("open"), path);
+        unlink(path + "/.git/config");
+        mkdir(path + "/.git/config");
+        assertThrows("GIT-CONFIG-ERROR", "not a regular file", p.getCallReference("open"), path);
+        rmdir(path + "/.git/config");
+        symlink(dir + "/outside/inc", path + "/.git/config");
+        assertThrows("FILESYSTEM-ACCESS-DENIED", p.getCallReference("open"), path);
+        unlink(path + "/.git/config");
+        # the policy is asked before the file is read
+        write_file(dir + "/outside/includes", includeSection());
+        symlink(dir + "/outside/includes", path + "/.git/config");
+        assertThrows("FILESYSTEM-ACCESS-DENIED", p.getCallReference("open"), path);
+    }
+
+    sshTest() {
+        Program p = getProgram();
+        string path = makeRepo("[core]\n\tsshCommand = invented\n");
+        Git::GitRepository repo = p.callFunction("open", path);
+        p.callFunction("remote", repo, "a", "ssh://git@host.invalid/x");
+        p.callFunction("remote", repo, "b", "git@host.invalid:x");
+        foreach string name in ("a", "b") {
+            assertThrows("GIT-CONFIG-ERROR", "core.sshCommand", \p.callFunction(), ("fetch", repo, name));
+            assertThrows("GIT-CONFIG-ERROR", "core.sshCommand", \p.callFunction(), ("push", repo, name));
+        }
+        # other remotes do not need it
+        p.callFunction("remote", repo, "c", makeRepo());
+        p.callFunction("fetch", repo, "c");
+    }
+
+    virtualTest() {
+        Program p = getProgram();
+        foreach Git::GitRepository repo in ((Git::GitRepository::createVirtual(), p.callFunction("virtual"))) {
+            foreach bool remote in ((False, True)) {
+                if (remote) {
+                    # it has a directory from now on
+                    p.callFunction("remote", repo, "r", makeRepo());
+                    p.callFunction("fetch", repo, "r");
+                }
+                p.callFunction("set", repo, "test.key", "value");
+                assertEq("value", p.callFunction("get", repo, "test.key"));
+                assertThrows("GIT-CONFIG-ERROR", "cannot be included", \p.callFunction(),
+                    ("set", repo, "include.path", dir + "/outside/inc"));
+                assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(),
+                    ("set", repo, "core.excludesFile", dir + "/outside/patterns"));
+            }
+        }
+    }
+
+    userTest() {
+        # there is no name in the repository's own file
+        string path = makeRepo();
+        string config = File::readTextFile(path + "/.git/config");
+        write_file(path + "/.git/config", replace(config, "name = Test", "")
+            + "[remote \"short\"]\n\turl = invented-short:repo\n");
+        string remote = makeRepo();
+        write_file(dir + "/home/.gitconfig", sprintf("[user]\n\tname = User\n[url \"%s\"]\n"
+            "\tinsteadOf = invented-short:repo\n", remote));
+        write_file(dir + "/home/s.q", UserScript);
+        string qore_bin = ENV.QORE_BIN ?? ENV.QORE_BINARY ?? QORE_ARGV[0] ?? "qore";
+        File f();
+        f.open2(dir + "/home/code", O_CREAT | O_WRONLY);
+        f.write(Code);
+        f.close();
+        string out = backquote(sprintf("HOME='%s/home' XDG_CONFIG_HOME='%s/home/none' '%s' '%s/home/s.q' '%s' "
+            "\"$(cat '%s/home/code')\"", dir, dir, qore_bin, dir, path, dir));
+        assertEq({
+            "mine": "\"User\"",
+            "lent": "null",
+            "own": "null",
+            "own, trusted caller": "null",
+            "fetch, made": "NETWORK-ACCESS-DENIED",
+            "fetch, virtual": "NETWORK-ACCESS-DENIED",
+            "virtual": "null",
+            "fetch, own": "NETWORK-ACCESS-DENIED",
+            "fetch, mine": "\"fetched\"",
+        }, (map {$1.split("=")[0]: $1.split("=")[1]}, out.split(";"), $1.val()));
+    }
+}

@@ -23,7 +23,6 @@
 */
 
 %modern
-%modern
 
 %prepend-module-path "${SCRIPT_DIR}/../build"
 %prepend-module-path "${SCRIPT_DIR}/../qlib"

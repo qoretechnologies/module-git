@@ -232,6 +232,14 @@ printf("HEAD: %s\n", repo.headCommitId());
     that is not allowed raises \c FILESYSTEM-ACCESS-DENIED before anything is changed. The temporary directory of a
     virtual repository is not subject to the policy.
 
+    A repository that sandboxed code opens or makes has the configuration of its own file only, without the files of the
+    user and of the host, so \c user.name and \c user.email must be set there for @ref commit(). libgit2 cannot read a
+    configuration file without the files that it includes, therefore every call raises \c GIT-CONFIG-ERROR if the file,
+    or the \c .gitmodules file, has an \c include or \c includeIf section. \c core.excludesFile and
+    \c core.attributesFile must name files that the policy allows to read, and a repository with \c core.sshCommand
+    cannot be used with a remote over SSH. In a sandbox @ref configGet() returns what the repository's own file has, also
+    with a repository object that it was lent, and @ref configSet() cannot include files.
+
     @since git 1.0
 */
 qclass GitRepository [arg=QoreGitRepository* repo; ns=Qore::Git; dom=FILESYSTEM,NETWORK; flags=final];
@@ -617,7 +625,8 @@ repo.configSet("user.email", "john@example.com");
     @param key the configuration key
     @param value the configuration value
 
-    @throw GIT-CONFIG-ERROR failed to set config value
+    @throw GIT-CONFIG-ERROR failed to set config value, or sandboxed code includes another file; see
+        @ref gitrepository_access
     @throw GIT-REPOSITORY-ERROR repository has been closed
 */
 nothing GitRepository::configSet(string key, string value) [flags=NAMED_ARGS] {
@@ -632,7 +641,8 @@ nothing GitRepository::configSet(string key, string value) [flags=NAMED_ARGS] {
 
     @param key the configuration key
 
-    @return the configuration value, or @ref nothing if not found
+    @return the configuration value, or @ref nothing if not found; in a sandbox the one of the repository's own file
+        (see @ref gitrepository_access)
 
     @throw GIT-CONFIG-ERROR failed to get config value
     @throw GIT-REPOSITORY-ERROR repository has been closed

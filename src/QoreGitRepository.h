@@ -54,6 +54,8 @@ private:
 
     // In-memory git config (used only in pure in-memory mode, before any migration)
     std::map<std::string, std::string> m_mem_config;
+    // the repository was opened by sandboxed code: only its own configuration file is used
+    bool m_own_config = false;
 
     DLLLOCAL QoreGitRepository(const QoreGitRepository&) = delete;
     DLLLOCAL QoreGitRepository& operator=(const QoreGitRepository&) = delete;
@@ -99,13 +101,27 @@ private:
         return ::remove(path);
     }
 
-    //! Checks that the repo is open
-    DLLLOCAL bool checkRepo(ExceptionSink* xsink) const {
+    //! Gives a repository the configuration of its own file only
+    /** For a repository that sandboxed code opens: without the files of the user and of the host
+
+        @return 0 for OK, -1 with an exception raised
+    */
+    DLLLOCAL int setOwnConfig(git_repository* repo, ExceptionSink* xsink);
+
+    //! Checks the configuration of a repository that sandboxed code opened, which can change at any time
+    /** It must not name a file that the policy of the caller does not permit; m_lock must be held
+
+        @return true if it can be used, false with an exception raised otherwise
+    */
+    DLLLOCAL bool checkOwnConfig(ExceptionSink* xsink);
+
+    //! Checks that the repo is open and that its configuration can be used
+    DLLLOCAL bool checkRepo(ExceptionSink* xsink) {
         if (!m_repo) {
             xsink->raiseException("GIT-REPOSITORY-ERROR", "repository has been closed");
             return false;
         }
-        return true;
+        return !m_own_config || checkOwnConfig(xsink);
     }
 
 protected:
