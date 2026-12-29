@@ -607,6 +607,8 @@ for (hash<auto> i in (status.pairIterator())) {
 
     @throw GIT-STATUS-ERROR failed to get status
     @throw GIT-REPOSITORY-ERROR repository has been closed
+    @throw FILESYSTEM-ACCESS-DENIED a changed or untracked file is in a place that the file-system policy of the
+    sandbox does not allow to read
 
     @see @ref Qore::Git::GIT_STATUS_INDEX_NEW, @ref Qore::Git::GIT_STATUS_WT_MODIFIED,
     @ref git_status_flags

@@ -119,6 +119,7 @@ class WriteAccessTest inherits QUnit::Test {
         addTestCase("rules for files of the working tree", \fileRuleTest());
         addTestCase("untracked files of a stash", \untrackedTest());
         addTestCase("a file through a linked directory", \addTest());
+        addTestCase("the status with a place that cannot be read", \statusTest());
         addTestCase("init", \initTest());
         addTestCase("repositories that are not on disk", \virtualTest());
         set_return_value(main());
@@ -226,6 +227,7 @@ class WriteAccessTest inherits QUnit::Test {
             "sub assert_eq(auto exp, auto val) { if (exp != val) { throw 'DIFFERENT', sprintf('%y %y', exp, val); } }\n"
             "sub read(Git::GitRepository repo) {" + Readers + "}\n"
             "sub pop(Git::GitRepository repo) { repo.stashPop(); }\n"
+            "auto sub status(Git::GitRepository repo) { return repo.status(); }\n"
             "sub add(Git::GitRepository repo, string name) { repo.add(name); }\n"
             "sub virtual() { Git::GitRepository repo = Git::GitRepository::createVirtual();"
             "    repo.writeFileString('a', 'a'); repo.commit('a'); repo.createBranch('b'); repo.checkout('b');"
@@ -340,6 +342,48 @@ class WriteAccessTest inherits QUnit::Test {
         write_file(path + "/.git/objects/info/alternates", makeRepo("ro") + "/.git/objects\n");
         p.callFunction(writer("commit"), p.callFunction("open", path));
         assertEq("empty", trim((new Git::GitRepository(path)).log(1)[0].message), "read-only alternate");
+    }
+
+    #! the names of changed files in a place that cannot be read are not given
+    statusTest() {
+        string path = makeRepo("allowed");
+        mkdir(path + "/closed");
+        mkdir(path + "/open");
+        write_file(path + "/closed/tracked.txt", "1");
+        write_file(path + "/open/tracked.txt", "1");
+        Git::GitRepository own(path);
+        map own.add($1), ("closed/tracked.txt", "open/tracked.txt");
+        own.commit("two directories");
+        hash<string, int> before = own.status();
+        Program p = getProgram(NOTHING, NOTHING, path + "/closed");
+        code<hash<string, int>()> status = hash<string, int> sub () {
+            return cast<hash<string, int>>(p.callFunction("status", p.callFunction("open", path)));
+        };
+        # nothing has changed there
+        assertEq(before, status());
+        write_file(path + "/open/tracked.txt", "22");
+        assertEq(own.status(), status());
+        assertEq(Git::GIT_STATUS_WT_MODIFIED, status(){"open/tracked.txt"});
+        code<nothing(string)> refused = sub (string what) {
+            foreach Git::GitRepository repo in (p.callFunction("open", path), own) {
+                try {
+                    p.callFunction("status", repo);
+                    fail(what);
+                } catch (hash<ExceptionInfo> ex) {
+                    assertEq("FILESYSTEM-ACCESS-DENIED", ex.err, what);
+                    assertFalse(ex.desc =~ /closed|tracked|secret/, what);
+                }
+            }
+        };
+        write_file(path + "/closed/tracked.txt", "22");
+        refused("a changed file");
+        unlink(path + "/closed/tracked.txt");
+        refused("a file that is not there");
+        write_file(path + "/closed/tracked.txt", "1");
+        write_file(path + "/closed/secret.txt", "1");
+        refused("a new file");
+        # code without a sandbox gets everything
+        assertEq(Git::GIT_STATUS_WT_NEW, own.status(){"closed/secret.txt"});
     }
 
     rightsTest() {

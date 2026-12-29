@@ -2022,6 +2022,8 @@ QoreHashNode* QoreGitRepository::getStatus(ExceptionSink* xsink) {
         return nullptr;
     }
 
+    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+    const char* workdir = git_repository_workdir(m_repo);
     ReferenceHolder<QoreHashNode> result(new QoreHashNode(autoTypeInfo), xsink);
     size_t count = git_status_list_entrycount(status_list);
     for (size_t i = 0; i < count; i++) {
@@ -2033,6 +2035,17 @@ QoreHashNode* QoreGitRepository::getStatus(ExceptionSink* xsink) {
         const char* path = nullptr;
         if (entry->index_to_workdir) {
             path = entry->index_to_workdir->new_file.path;
+            if (smh && workdir && path) {
+                // the exception of the policy has the path, which the calling code must not get
+                ExceptionSink xs;
+                if (!smh->filesystem().checkAccess((std::string(workdir) + path).c_str(), QSEC_READ, &xs)) {
+                    xs.clear();
+                    git_status_list_free(status_list);
+                    xsink->raiseException("FILESYSTEM-ACCESS-DENIED", "the status of the working tree cannot be given: "
+                        "it has a change in a place that the file-system policy of the sandbox does not allow to read");
+                    return nullptr;
+                }
+            }
         } else if (entry->head_to_index) {
             path = entry->head_to_index->new_file.path;
         }
