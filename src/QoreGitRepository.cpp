@@ -72,6 +72,21 @@ static bool isGitDirComponent(const char* p, size_t len) {
     return (len == 4 && !strncasecmp(p, ".git", 4)) || (len == 5 && !strncasecmp(p, "git~1", 5));
 }
 
+//! The longest path in a repository, as in the working tree of libgit2; it limits the depth of directories, too
+static constexpr size_t MaxRepoPath = 4096;
+
+//! Checks the length of a path in a tree, and the stack for one more directory
+/** @return true if both are OK, false if an exception was raised
+*/
+static bool checkTreePath(const std::string& path, ExceptionSink* xsink) {
+    if (path.size() > MaxRepoPath) {
+        xsink->raiseException("GIT-PATH-ERROR", "a path in the repository has %zu bytes; the limit is %zu", path.size(),
+            MaxRepoPath);
+        return false;
+    }
+    return !q_check_stack(xsink);
+}
+
 //! Validates and normalizes a repository-relative path
 /** Rejects empty paths, absolute paths, any ".." path component to prevent escaping
     the repository working tree (path traversal), and any component that names the git
@@ -82,7 +97,7 @@ static bool isGitDirComponent(const char* p, size_t len) {
     The path is normalized as git stores it: empty components and \c "." components are removed (\c "./x" and
     \c "a//b" name \c "x" and \c "a/b"), so that the path that is written to the working tree, kept in the virtual
     tree, staged and committed is the same.  A path that names no file after normalization (\c "." or one that ends
-    with \c "/") is rejected.
+    with \c "/") is rejected, and so is one with more than MaxRepoPath bytes.
 
     @param path the path given
     @param norm the normalized path, set if the path is accepted
@@ -97,6 +112,11 @@ static bool validateRepoPath(const char* path, std::string& norm, ExceptionSink*
     if (path[0] == '/') {
         xsink->raiseException("GIT-PATH-ERROR", "absolute path '%s' is not allowed; "
             "repository paths must be relative to the working tree", path);
+        return false;
+    }
+    size_t size = strlen(path);
+    if (size > MaxRepoPath) {
+        xsink->raiseException("GIT-PATH-ERROR", "the path has %zu bytes; the limit is %zu", size, MaxRepoPath);
         return false;
     }
     norm.clear();
@@ -1759,6 +1779,9 @@ QoreListNode* QoreGitRepository::listFiles(const char* glob, bool recursive, Exc
                         const git_tree_entry* entry = git_tree_entry_byindex(t, i);
                         const char* name = git_tree_entry_name(entry);
                         std::string full_path = prefix.empty() ? name : prefix + "/" + name;
+                        if (!checkTreePath(full_path, xsink)) {
+                            return -1;
+                        }
 
                         if (git_tree_entry_type(entry) == GIT_OBJECT_TREE) {
                             git_tree* subtree = nullptr;
@@ -1777,8 +1800,11 @@ QoreListNode* QoreGitRepository::listFiles(const char* glob, bool recursive, Exc
                     }
                     return 0;
                 };
-                walkTree(tree, "");
+                int walk_rc = walkTree(tree, "");
                 git_tree_free(tree);
+                if (walk_rc < 0) {
+                    return nullptr;
+                }
             }
         }
     }
@@ -2205,6 +2231,9 @@ int QoreGitRepository::buildTreeFromVirtualTree(git_oid* tree_oid, ExceptionSink
 
     // Recursively build trees bottom-up
     std::function<int(DirEntry&, git_oid*)> buildTree = [&](DirEntry& dir, git_oid* out) -> int {
+        if (q_check_stack(xsink)) {
+            return -1;
+        }
         git_treebuilder* builder = nullptr;
         int rc = git_treebuilder_new(&builder, m_repo, nullptr);
         if (rc < 0) {
@@ -2262,6 +2291,9 @@ int QoreGitRepository::populateVirtualTreeFromGitTree(const git_tree* tree,
         const git_tree_entry* entry = git_tree_entry_byindex(tree, i);
         const char* name = git_tree_entry_name(entry);
         std::string full_path = prefix.empty() ? name : prefix + "/" + name;
+        if (!checkTreePath(full_path, xsink)) {
+            return -1;
+        }
 
         if (git_tree_entry_type(entry) == GIT_OBJECT_TREE) {
             // Recurse into subtree

@@ -74,6 +74,8 @@ class PathNormalizationTest inherits QUnit::Test {
         addTestCase("add and unstage", \testIndex());
         addTestCase("data provider", \testDataProvider());
         addTestCase("refused paths", \testRefused());
+        addTestCase("long paths", \testLong());
+        addTestCase("deep directories of another repository", \testDeep());
         set_return_value(main());
     }
 
@@ -124,6 +126,54 @@ class PathNormalizationTest inherits QUnit::Test {
         dp.getChildProviderEx("commit").doRequest({"message": "dp"});
         assertEq(("dp/x.txt",), dp.getChildProviderEx("list-files").doRequest().files);
         assertEq({}, dp.getChildProviderEx("status").doRequest().files ?? {});
+    }
+
+    #! a path can have 4096 bytes
+    testLong() {
+        Git::GitRepository repo = Git::GitRepository::createVirtual();
+        # one directory in the other
+        string deepest = strmul("a/", 2047) + "bb";
+        assertEq(4096, deepest.size());
+        repo.writeFileString(deepest, "deep");
+        repo.commit("deep");
+        assertEq((deepest,), repo.listFiles());
+        repo.createBranch("other");
+        repo.checkout("other");
+        assertEq("deep", repo.readFileString(deepest));
+        assertThrows("GIT-PATH-ERROR", "4097 bytes; the limit is 4096", \repo.writeFileString(),
+            (deepest + "b", "deep"));
+        assertThrows("GIT-PATH-ERROR", "the limit is 4096", \repo.writeFileString(),
+            (strmul("a/", 1000000) + "b", "deep"));
+        assertEq((deepest,), repo.listFiles());
+    }
+
+    #! a repository can have deeper directories than the module makes
+    testDeep() {
+        string path = make_tmp_dir("git-deep-");
+        on_exit remove_tree(path);
+        Git::GitRepository::init(path, True);
+        # git makes the commit
+        string file = path + "/import";
+        File f();
+        f.open2(file, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write("commit refs/heads/main\ncommitter T <t@example.invalid> 1700000000 +0000\ndata 4\ndeep\n"
+            "M 100644 inline " + strmul("a/", 3000) + "b\ndata 1\nx\n\n");
+        f.close();
+        int rc;
+        backquote(sprintf("git --git-dir=%s fast-import --quiet < %s 2>&1", path, file), \rc);
+        if (rc) {
+            testSkip("git cannot make the repository");
+        }
+        f.open2(path + "/HEAD", O_WRONLY | O_TRUNC);
+        f.write("ref: refs/heads/main\n");
+        f.close();
+        Git::GitRepository repo(path);
+        assertThrows("GIT-PATH-ERROR", "the limit is 4096", \repo.listFiles());
+        Git::GitRepository virtual = Git::GitRepository::createVirtual();
+        virtual.addRemote("deep", path);
+        virtual.fetch("deep");
+        assertThrows("GIT-PATH-ERROR", "the limit is 4096", \virtual.checkout(), "deep/main");
+        assertEq((), virtual.listFiles());
     }
 
     testRefused() {
