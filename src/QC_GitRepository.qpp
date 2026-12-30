@@ -225,7 +225,8 @@ printf("HEAD: %s\n", repo.headCommitId());
       @ref stashPop(), @ref unstage(), @ref writeFile() and @ref writeFileString(); @ref init() needs the rights to
       write and create, and all of them if the git directory is there already and not empty
     - symbolic links in these directories count with the place that they lead to, and what is in a directory that a link
-      leads to is checked as well; the \c hooks, \c lfs, \c modules and \c worktrees directories are not used
+      leads to is checked as well; the \c hooks, \c lfs, \c modules and \c worktrees directories are not used;
+      a directory that cannot be read raises \c GIT-REPOSITORY-ERROR
     - @ref checkout(), a fast-forward @ref merge(), @ref stash() and @ref stashPop() also need these rights for each
       file that they change, and @ref add() needs the right to read the file
 
@@ -233,15 +234,16 @@ printf("HEAD: %s\n", repo.headCommitId());
     that is not allowed raises \c FILESYSTEM-ACCESS-DENIED before anything is changed. The temporary directory of a
     virtual repository is not subject to the policy.
 
-    A repository that sandboxed code opens or makes has the configuration of its own file only, without the files of the
-    user and of the host, and that of \c config.worktree is not used, so \c user.name and \c user.email must be set there for @ref commit(). libgit2 cannot read a
-    configuration file without the files that it includes, therefore every call raises \c GIT-CONFIG-ERROR if the file,
-    or the \c .gitmodules file, has an \c include or \c includeIf section. \c core.excludesFile and
-    \c core.attributesFile must name files that the policy allows to read, and a repository with \c core.sshCommand
-    cannot be used with a remote over SSH. Without \c core.excludesFile and \c core.attributesFile, libgit2 uses the
-    patterns in the \c ignore and \c attributes files of the user running the process; they only decide which files are
-    ignored and how line ends are written. In a sandbox @ref configGet() returns what the repository's own file has, also
-    with a repository object that it was lent, and @ref configSet() cannot include files.
+    A repository that sandboxed code opens or makes has the configuration of its own file only, without the files of
+    the user and of the host, and that of \c config.worktree is not used, so \c user.name and \c user.email must be
+    set there for @ref commit(). libgit2 cannot read a configuration file without the files that it includes,
+    therefore every call raises \c GIT-CONFIG-ERROR if the file, or the \c .gitmodules file, has an \c include or
+    \c includeIf section. \c core.excludesFile and \c core.attributesFile must name files that the policy allows to read,
+    and a repository with \c core.sshCommand cannot be used with a remote over SSH. Without \c core.excludesFile and
+    \c core.attributesFile, libgit2 uses the patterns in the \c ignore and \c attributes files of the user running the
+    process; they only decide which files are ignored and how line ends are written. In a sandbox @ref configGet()
+    returns what the repository's own file has, also with a repository object that it was lent, and @ref configSet()
+    cannot include files.
 
     @since git 1.0
 */
@@ -941,7 +943,8 @@ repo.fetch("upstream");      # fetch from named remote
     host of a redirect) looks the host up once, checks every address against the network policy of the sandbox, and
     connects only to a checked address; one denied address refuses the connection.  No proxy is used.  This needs a
     libgit2 release that the module was verified with; with another one, git connections over the network are
-    refused where the network is restricted.
+    refused where the network is restricted. The same goes for connections over SSH if libgit2 starts the \c ssh program
+    for them or does not say that it makes them itself (it can say it from release 1.9 on).
 */
 nothing GitRepository::fetch(*string remote) [dom=NETWORK;flags=NAMED_ARGS] {
     repo->fetch(remote ? remote->c_str() : nullptr, xsink);

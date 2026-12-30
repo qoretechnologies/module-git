@@ -59,6 +59,10 @@
 #define QORE_LIBGIT2_MINOR LIBGIT2_VER_MINOR
 #endif
 
+//! True if the module is built with the headers of the given release of libgit2 or a newer one
+#define QORE_LIBGIT2_FROM(major, minor) \
+    (QORE_LIBGIT2_MAJOR > (major) || (QORE_LIBGIT2_MAJOR == (major) && QORE_LIBGIT2_MINOR >= (minor)))
+
 namespace {
 //! The layout of libgit2's private socket stream (\c git_socket_stream in src/libgit2/streams/socket.h)
 /** libgit2's libssh2 transport casts the stream that \c git_socket_stream_new() gives it to \c git_socket_stream and
@@ -68,9 +72,10 @@ namespace {
 
     Verified by reading the sources of every release in VerifiedReleases (1.5.0 to 1.9.8): the structure is
     identical (the public git_stream first, then host, port and the descriptor), the cast of the ssh transport is
-    the only use of it outside libgit2's own stream functions and reads only \c s, and every connection of the
-    network transports is made with \c git_socket_stream_new(), which takes the registered stream, after the only
-    host name lookup of libgit2 (in its own stream).  A libgit2 release that is not in the list does not get the
+    the only use of it outside libgit2's own stream functions and reads only \c s, and every connection that libgit2
+    makes for a network transport is made with \c git_socket_stream_new(), which takes the registered stream; the only
+    host name lookup of libgit2 is in its own stream.  An SSH transport that starts the \c ssh program makes none
+    (see qore_git_stream_used_for_ssh()).  A libgit2 release that is not in the list does not get the
     stream (see qore_git_stream_register()): it must be read again before it is added.
 */
 struct QoreGitSocketStream {
@@ -104,6 +109,24 @@ constexpr int StreamTimeout = -37;
 
 //! True if the stream is registered
 std::atomic<bool> stream_registered{false};
+
+//! The timeout of a stream for a connection in milliseconds, or 0; libgit2 has timeouts from release 1.7 on
+int stream_get_connect_timeout([[maybe_unused]] const git_stream& stream) {
+#if QORE_LIBGIT2_FROM(1, 7)
+    return stream.connect_timeout;
+#else
+    return 0;
+#endif
+}
+
+//! The timeout of a stream for reading and writing in milliseconds, or 0
+int stream_get_timeout([[maybe_unused]] const git_stream& stream) {
+#if QORE_LIBGIT2_FROM(1, 7)
+    return stream.timeout;
+#else
+    return 0;
+#endif
+}
 
 //! Sets the error of libgit2 for the calling thread
 void stream_error(const std::string& msg) {
@@ -177,15 +200,16 @@ int stream_connect_intern(QoreGitSocketStream* st, ExceptionSink* xsink) {
         }
     }
 
+    const int connect_timeout = stream_get_connect_timeout(st->parent);
     int error = -1;
     for (const struct addrinfo* ai = info; ai; ai = ai->ai_next) {
         int s = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
         if (s < 0) {
             continue;
         }
-        error = stream_connect_address(s, ai, st->parent.connect_timeout);
+        error = stream_connect_address(s, ai, connect_timeout);
         if (!error) {
-            if (st->parent.timeout && !st->parent.connect_timeout && stream_set_nonblocking(s)) {
+            if (stream_get_timeout(st->parent) && !connect_timeout && stream_set_nonblocking(s)) {
                 close(s);
                 return -1;
             }
@@ -230,13 +254,13 @@ int stream_connect(git_stream* stream) {
 //! Waits for the socket to be ready, with the timeout of the stream; returns 1 if ready, 0 on timeout, -1 on error
 int stream_wait(QoreGitSocketStream* st, short events) {
     struct pollfd fd = {st->s, events, 0};
-    return poll(&fd, 1, st->parent.timeout);
+    return poll(&fd, 1, stream_get_timeout(st->parent));
 }
 
 ssize_t stream_write(git_stream* stream, const char* data, size_t len, int flags) {
     QoreGitSocketStream* st = reinterpret_cast<QoreGitSocketStream*>(stream);
     ssize_t rc = send(st->s, data, len, MSG_NOSIGNAL);
-    if (rc < 0 && st->parent.timeout && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    if (rc < 0 && stream_get_timeout(st->parent) && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         int ready = stream_wait(st, POLLOUT);
         if (!ready) {
             stream_error("could not write to socket: timed out");
@@ -254,7 +278,7 @@ ssize_t stream_write(git_stream* stream, const char* data, size_t len, int flags
 ssize_t stream_read(git_stream* stream, void* data, size_t len) {
     QoreGitSocketStream* st = reinterpret_cast<QoreGitSocketStream*>(stream);
     ssize_t rc = recv(st->s, data, len, 0);
-    if (rc < 0 && st->parent.timeout && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    if (rc < 0 && stream_get_timeout(st->parent) && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         int ready = stream_wait(st, POLLIN);
         if (!ready) {
             stream_error("could not read from socket: timed out");
@@ -304,7 +328,7 @@ int stream_init(git_stream** out, const char* host, const char* port) {
         return -1;
     }
     st->parent.version = GIT_STREAM_VERSION;
-#if QORE_LIBGIT2_MAJOR > 1 || (QORE_LIBGIT2_MAJOR == 1 && QORE_LIBGIT2_MINOR >= 7)
+#if QORE_LIBGIT2_FROM(1, 7)
     // the timeouts that libgit2 gives its own stream
     int timeout = 0;
     if (!git_libgit2_opts(GIT_OPT_GET_SERVER_TIMEOUT, &timeout)) {
@@ -363,6 +387,21 @@ void qore_git_stream_unregister() {
 
 bool qore_git_stream_registered() {
     return stream_registered.load(std::memory_order_acquire);
+}
+
+bool qore_git_stream_used_for_ssh() {
+    if (!qore_git_stream_registered()) {
+        return false;
+    }
+    // the stream is registered only if libgit2 has the minor release of these headers
+#if QORE_LIBGIT2_FROM(1, 9)
+    const char* backend = git_libgit2_feature_backend(GIT_FEATURE_SSH);
+    return backend && !strcmp(backend, "libssh2");
+#elif QORE_LIBGIT2_FROM(1, 8)
+    return false;
+#else
+    return true;
+#endif
 }
 
 QoreGitStreamSinkHelper::QoreGitStreamSinkHelper(ExceptionSink* xsink) : prev(stream_xsink) {

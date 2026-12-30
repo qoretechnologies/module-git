@@ -6,7 +6,8 @@
    later one the next, and the last one is repeated.  An answer is a list of addresses separated by commas; "-" is a
    lookup that fails, "~" an IPv6 address with a scope.  Each lookup of these names adds a line to
    GIT_TEST_LOOKUPS; a lookup of a numeric address only (AI_NUMERICHOST) is not one.
-   GIT_TEST_LIBGIT2_VERSION=<major>.<minor>.<revision>: the release that git_libgit2_version() reports.  */
+   GIT_TEST_LIBGIT2_VERSION=<major>.<minor>.<revision>: the release that git_libgit2_version() reports.
+   GIT_TEST_SSH_BACKEND=<name>: what git_libgit2_feature_backend() reports for SSH (GIT_FEATURE_SSH).  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <netdb.h>
@@ -25,6 +26,17 @@ int git_libgit2_version(int* major, int* minor, int* rev) {
     }
     version_t next = (version_t)dlsym(RTLD_NEXT, "git_libgit2_version");
     return next ? next(major, minor, rev) : -1;
+}
+
+typedef const char* (*backend_t)(int);
+
+const char* git_libgit2_feature_backend(int feature) {
+    const char* env = getenv("GIT_TEST_SSH_BACKEND");
+    if (env && feature == 4) {
+        return env;
+    }
+    backend_t next = (backend_t)dlsym(RTLD_NEXT, "git_libgit2_feature_backend");
+    return next ? next(feature) : NULL;
 }
 
 typedef int (*lookup_t)(const char*, const char*, const struct addrinfo*, struct addrinfo**);

@@ -455,6 +455,19 @@ class WriteAccessTest inherits QUnit::Test {
         }
         refused(p, path, "read-only directories of objects");
 
+        # links in a directory that can be passed, but not listed; root can list each directory
+        if (geteuid()) {
+            path = makeRepo("allowed");
+            string heads = path + "/.git/refs/heads/a";
+            mkdir(heads);
+            symlink(dir + "/denied", heads + "/d");
+            chmod(heads, 0311);
+            on_exit chmod(heads, 0755);
+            assertThrows("GIT-REPOSITORY-ERROR", "cannot be read", \p.callFunction(), ("open", path));
+            chmod(heads, 0755);
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("open", path), "denied, can be listed");
+        }
+
         # hooks are not used
         path = makeRepo("allowed");
         remove_tree(path + "/.git/hooks");
@@ -719,6 +732,32 @@ class WriteAccessTest inherits QUnit::Test {
             mkdir(path + sub_dir + "/refs");
             write_file(path + sub_dir + "/config", "[test]\n\tkey = own\n");
             assertEq("own", p.callFunction("init", path, bare).configGet("test.key"));
+
+            # a directory that can be passed, but not listed
+            if (geteuid()) {
+                path = part("unread");
+                string unread = path + sub_dir;
+                symlink(dir + "/denied", unread + "/refs");
+                chmod(unread, 0311);
+                on_exit chmod(unread, 0755);
+                assertThrows("GIT-REPOSITORY-ERROR", "cannot be read", \p.callFunction(), ("init", path, bare));
+            }
+
+            # one slash after ".git" names the git directory, but with two libgit2 makes another one in it
+            if (!bare) {
+                path = part("slashes");
+                p.callFunction("init", path + "/.git/", bare);
+                assertTrue(is_file(path + "/.git/HEAD"));
+                path = part("slashes");
+                write_file(path + "/.git/config", "[include]\n\tpath = " + dir + "/denied/inc\n");
+                assertThrows("GIT-CONFIG-ERROR", "includes", p.getCallReference("init"), (path + "/.git/", bare));
+                assertFalse(is_file(path + "/.git/HEAD"));
+                path = part("slashes");
+                mkdir(path + "/.git/.git");
+                write_file(path + "/.git/.git/config", "[include]\n\tpath = " + dir + "/denied/inc\n");
+                assertThrows("GIT-CONFIG-ERROR", "includes", p.getCallReference("init"), (path + "/.git//", bare));
+                assertFalse(is_file(path + "/.git/.git/HEAD"));
+            }
 
             # a directory that is there, but empty, needs no more rights than a new one
             path = part("empty");

@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -436,6 +437,20 @@ static bool isUnusedGitEntry(const char* name) {
     return !strcmp(name, "hooks") || !strcmp(name, "modules") || !strcmp(name, "worktrees") || !strcmp(name, "lfs");
 }
 
+//! Raises the exception for a directory that cannot be read, unless there is none
+/** libgit2 can follow names in a directory that it can pass but not list: links in it cannot be checked
+
+    @return true if there is no such directory, false with an exception raised otherwise
+*/
+static bool checkUnreadDirectory(const std::string& dir, int err, ExceptionSink* xsink) {
+    if (err == ENOENT || err == ENOTDIR) {
+        return true;
+    }
+    xsink->raiseException("GIT-REPOSITORY-ERROR", "directory '%s' cannot be read, which is needed in a sandbox to "
+        "check what is in it: %s", dir.c_str(), strerror(err));
+    return false;
+}
+
 //! Checks a git directory and what is in it against the file-system policy
 /** Its entries, and the names that are written there whether they exist or not, are checked with the given access
     mode, and every symbolic link below it, as libgit2 follows it when it reads or writes; a directory that a link
@@ -468,13 +483,24 @@ static bool checkGitDirAccess(QoreSandboxManager* sm, std::string dir, int mode,
         std::unique_ptr<DIR, int(*)(DIR*)> d(opendir((dir + rel).c_str()), closedir);
         struct stat dst;
         if (!d || fstat(dirfd(d.get()), &dst)) {
-            continue;  // nothing there, or nothing that libgit2 can read, either
+            if (!checkUnreadDirectory(dir + rel, errno, xsink)) {
+                return false;
+            }
+            continue;
         }
         int kind = !depth ? 0 : (rel.compare(0, 8, "/objects") ? 1 : 2);
         if (!visited.insert(std::make_tuple(dst.st_dev, dst.st_ino, kind)).second) {
             continue;
         }
-        while (struct dirent* e = readdir(d.get())) {
+        while (true) {
+            errno = 0;
+            struct dirent* e = readdir(d.get());
+            if (!e) {
+                if (errno && !checkUnreadDirectory(dir + rel, errno, xsink)) {
+                    return false;
+                }
+                break;
+            }
             if ((++count % 1000) == 0 && qore_check_cancel(xsink, "git repository access check")) {
                 return false;
             }
@@ -617,12 +643,18 @@ static bool checkConfigBeforeOpen(QoreSandboxManager* sm, const char* path, Exce
     directory that is not there or empty needs no other rights than a new one.
 */
 static bool checkInitDirectory(QoreSandboxManager* sm, const char* path, bool bare, ExceptionSink* xsink) {
-    // the directory as libgit2 chooses it
+    // the directory as libgit2 chooses it: a path that ends with "/.git" or "/.git/", but not with more slashes, is
+    // the git directory itself
     std::string gitdir = path;
+    auto ends_with = [&gitdir](const char* suffix) {
+        size_t len = strlen(suffix);
+        return gitdir.size() >= len && !gitdir.compare(gitdir.size() - len, len, suffix);
+    };
+    const bool add_dotgit = !bare && !ends_with("/.git") && !ends_with("/.git/");
     while (gitdir.size() > 1 && gitdir.back() == '/') {
         gitdir.pop_back();
     }
-    if (!bare && (gitdir.size() < 5 || gitdir.compare(gitdir.size() - 5, 5, "/.git"))) {
+    if (add_dotgit) {
         gitdir += "/.git";
     }
     if (!sm->filesystem().checkAccess(gitdir.c_str(), QSEC_CREATE | QSEC_WRITE, xsink)) {
@@ -630,10 +662,18 @@ static bool checkInitDirectory(QoreSandboxManager* sm, const char* path, bool ba
     }
     std::unique_ptr<DIR, int(*)(DIR*)> d(opendir(gitdir.c_str()), closedir);
     if (!d) {
-        return true;
+        return checkUnreadDirectory(gitdir, errno, xsink);
     }
     bool empty = true;
-    while (struct dirent* e = readdir(d.get())) {
+    while (true) {
+        errno = 0;
+        struct dirent* e = readdir(d.get());
+        if (!e) {
+            if (errno && !checkUnreadDirectory(gitdir, errno, xsink)) {
+                return false;
+            }
+            break;
+        }
         if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) {
             empty = false;
             break;
@@ -689,7 +729,8 @@ static bool checkLocalRemoteAccess(QoreSandboxManager* sm, const std::string& pa
     checked against the file-system policy of an active sandbox (see checkLocalRemoteAccess()) with \c QSEC_READ for
     a fetch and QORE_GIT_WRITE_ACCESS for a push.  The connections to one that it reaches over the network are checked
     by the module's stream when libgit2 makes them (see qore_git_stream_register()); where the stream is not
-    registered, such a remote is refused if the network is restricted.  When no sandbox manager is active nothing is
+    registered, or is not used for SSH (see qore_git_stream_used_for_ssh()), such a remote is refused if the network
+    is restricted.  When no sandbox manager is active nothing is
     checked.
 
     A URL is local, as libgit2 selects its transport, if it starts with \c "file://" in any case, or if it has none
@@ -747,8 +788,9 @@ static bool checkRemoteAccess(git_repository* repo, const char* url, bool push, 
             return false;
         }
     }
-    if (network && !hasPrefixIcase(url, "http://") && !hasPrefixIcase(url, "https://")
-        && !hasPrefixIcase(url, "git://")) {
+    const bool ssh = network && !hasPrefixIcase(url, "http://") && !hasPrefixIcase(url, "https://")
+        && !hasPrefixIcase(url, "git://");
+    if (ssh) {
         git_config* c = nullptr;
         git_config_entry* e = nullptr;
         int rc = git_repository_config_snapshot(&c, repo);
@@ -768,7 +810,7 @@ static bool checkRemoteAccess(git_repository* repo, const char* url, bool push, 
     }
     // a connection uses the address that was checked: the module's stream checks every address when libgit2
     // connects (see qore_git_stream_register())
-    if (qore_git_stream_registered()) {
+    if (ssh ? qore_git_stream_used_for_ssh() : qore_git_stream_registered()) {
         return true;
     }
     // without the stream, git connections over the network are refused where the network is restricted
@@ -779,6 +821,12 @@ static bool checkRemoteAccess(git_repository* repo, const char* url, bool push, 
 #endif
     int major = 0, minor = 0, rev = 0;
     git_libgit2_version(&major, &minor, &rev);
+    if (ssh && qore_git_stream_registered()) {
+        xsink->raiseException("NETWORK-ACCESS-DENIED", "git connections over SSH are refused where the network is "
+            "restricted with this build of libgit2 %d.%d.%d, which is not known to make them itself", major, minor,
+            rev);
+        return false;
+    }
     xsink->raiseException("NETWORK-ACCESS-DENIED", "git connections over the network are refused where the network "
         "is restricted with libgit2 %d.%d.%d", major, minor, rev);
     return false;

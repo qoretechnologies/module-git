@@ -314,6 +314,28 @@ hash<auto> sub run_case(string name) {
             result.local = local.err;
             return result;
         }
+
+        # a libgit2 that starts the ssh program: only its SSH remotes are refused where the network is restricted, also
+        # if the address is allowed
+        case "ssh-program": {
+            Peer p1("127.0.0.1");
+            on_exit p1.stop();
+            hash<auto> result = {};
+            foreach string url in ("ssh://same.test:" + p1.port + "/x.git", "same.test:x.git",
+                    "SSH+git://same.test:" + p1.port + "/x.git") {
+                hash<auto> r = try_run(policy("127.0.0.3/32"), sub () { repo(url).fetch(); });
+                result{replace(url, p1.port.toString(), "P")} = r.err == "NETWORK-ACCESS-DENIED"
+                    && (r.desc ?? "").find("connections over SSH are refused") >= 0;
+            }
+            result.accepted = p1.counts().accepted;
+            hash<auto> http = try_run(policy("127.0.0.3/32"),
+                sub () { repo("http://same.test:" + p1.port + "/x.git").fetch(); });
+            result.http = {"denied": http.err == "NETWORK-ACCESS-DENIED", "requests": p1.counts().requests.size()};
+            # not refused by the module where the network is not restricted
+            hash<auto> open = try_run(policy(), sub () { repo("ssh://same.test:" + p1.port + "/x.git").fetch(); });
+            result.open = open.err == "NETWORK-ACCESS-DENIED";
+            return result;
+        }
     }
     throw "CASE", name;
 }

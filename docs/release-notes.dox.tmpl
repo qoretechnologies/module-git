@@ -10,7 +10,8 @@
     - with a sandbox, a git connection uses the address that was checked: every connection of fetch, push, pull and
       connectRemote() (over http, https, git and ssh, and to the host of a redirect) looks the host up once, checks
       every address and connects only to a checked one; no proxy is used; with a libgit2 release that the module was
-      not verified with, git connections over the network are refused where the network is restricted
+      not verified with, git connections over the network are refused where the network is restricted, and so are
+      connections over SSH if libgit2 starts the \c ssh program for them
     - every operation that writes to a repository needs the rights to read, write, create and delete in its working
       tree and its git directories, wherever they are; opening it needs the right to read them (see
       @ref gitrepository_access)

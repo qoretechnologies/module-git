@@ -60,6 +60,7 @@ public class ConnectionAddressesTest inherits QUnit::Test {
         addTestCase("no proxy", \testProxy());
         addTestCase("unrestricted connections", \testUnrestricted());
         addTestCase("a libgit2 release that was not verified", \testFallback());
+        addTestCase("a libgit2 that starts the ssh program", \testSshProgram());
         set_return_value(main());
     }
 
@@ -74,15 +75,17 @@ public class ConnectionAddressesTest inherits QUnit::Test {
     }
 
     #! runs a case in a child process and compares its result
-    private check(string name, hash<auto> expected, *int expected_lookups, *string version) {
+    private check(string name, hash<auto> expected, *int expected_lookups, *string version,
+            *string ssh_backend) {
         if (PlatformOS != "Linux") {
             testSkip("the stand-in for the lookup needs Linux");
         }
         string lookups = sprintf("%s/lookups-%d", dir.path, ++case_no);
         int rc;
-        string out = backquote(sprintf("GIT_TEST_ANSWERS='%s' GIT_TEST_LOOKUPS=%s %sLD_PRELOAD=%s/answers.so "
+        string out = backquote(sprintf("GIT_TEST_ANSWERS='%s' GIT_TEST_LOOKUPS=%s %s%sLD_PRELOAD=%s/answers.so "
             "QORE_MODULE_DIR='%s' timeout -k 5 120 %s -b --exec-mode=%s %s/child.q %s 2>&1",
-            Answers, lookups, version ? "GIT_TEST_LIBGIT2_VERSION=" + version + " " : "", dir.path, module_dir,
+            Answers, lookups, version ? "GIT_TEST_LIBGIT2_VERSION=" + version + " " : "",
+            ssh_backend ? "GIT_TEST_SSH_BACKEND=" + ssh_backend + " " : "", dir.path, module_dir,
             QORE_ARGV[0], Modes{int((new Program(PO_MODERN)).getExecMode())}, Dir, name), \rc);
         assertEq(sprintf("RESULT %y\n", expected), out, name);
         assertEq(0, rc, name + ": exit code");
@@ -126,6 +129,22 @@ public class ConnectionAddressesTest inherits QUnit::Test {
     testUnrestricted() {
         hash<auto> ok = {"denied": False, "requests": 1};
         check("unrestricted", {"none": ok, "open": ok, "bind denied": ok, "capability": ok});
+    }
+
+    testSshProgram() {
+        int rc;
+        string version = trim(backquote("pkg-config --modversion libgit2 2>/dev/null", \rc));
+        if (rc || version !~ /^1\.(9|[1-9][0-9])\./) {
+            testSkip("libgit2 says from release 1.9 on how it connects with SSH");
+        }
+        check("ssh-program", {
+            "ssh://same.test:P/x.git": True,
+            "same.test:x.git": True,
+            "SSH+git://same.test:P/x.git": True,
+            "accepted": 0,
+            "http": {"denied": False, "requests": 1},
+            "open": False,
+        }, NOTHING, NOTHING, "exec");
     }
 
     testFallback() {

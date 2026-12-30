@@ -32,10 +32,12 @@
 #include "git-module.h"
 
 //! Registers the module's socket stream with libgit2 (once, at module initialization)
-/** libgit2 makes the connections of every network transport (http, https over its TLS stream, git, ssh, an http proxy
-    and the hosts of redirects) with the stream registered for \c GIT_STREAM_STANDARD.  The module's stream looks the
-    host up once, checks every address against the network policy of the sandbox that governs the calling code, and
-    connects only to a checked address; without a sandbox it connects as libgit2's own stream does.
+/** libgit2 makes the connections of every network transport (http, https over its TLS stream, git, ssh with libssh2, an
+    http proxy and the hosts of redirects) with the stream registered for \c GIT_STREAM_STANDARD.  A libgit2 that
+    starts the \c ssh program for SSH makes no connection for it itself (see qore_git_stream_used_for_ssh()).  The
+    module's stream looks the host up once, checks every address against the network policy of the sandbox that
+    governs the calling code, and connects only to a checked address; without a sandbox it connects as libgit2's own
+    stream does.
 
     The stream is registered only when the libgit2 that is loaded is a release whose private socket stream layout was
     verified (see qore_git_stream_release_verified()) and has the major and minor version of the headers that the
@@ -51,6 +53,12 @@ DLLLOCAL void qore_git_stream_unregister();
 
 //! Returns true if the module's stream is registered: connections use the address that was checked
 DLLLOCAL bool qore_git_stream_registered();
+
+//! Returns true if libgit2 makes the connections of its SSH transport with the registered stream
+/** libgit2 can be built to start the \c ssh program instead from release 1.8 on (\c USE_SSH=exec), and says which form
+    it has from release 1.9 on: false is returned for 1.8, where it is not known.
+*/
+DLLLOCAL bool qore_git_stream_used_for_ssh();
 
 //! Returns true if the given libgit2 release is one whose private socket stream layout was verified
 DLLLOCAL bool qore_git_stream_release_verified(int major, int minor, int rev);
