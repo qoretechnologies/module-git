@@ -31,6 +31,7 @@
 
 #include <qore/QoreSandboxManager.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -39,10 +40,14 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <set>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <string>
 #include <strings.h>
+#include <tuple>
 #include <unistd.h>
+#include <vector>
 
 //! nftw callback for best-effort recursive directory removal
 static int qore_git_rm_cb(const char* path, const struct stat*, int, struct FTW*) {
@@ -488,6 +493,41 @@ static bool fileUrlToPath(const char* url, std::string& path, ExceptionSink* xsi
     return true;
 }
 
+//! Reads a file of a repository that must be a regular file; a file that does not exist is empty
+/** It is opened without blocking, as it can be anything: opening a named pipe would wait for a writer
+*/
+static bool readRegularFile(const std::string& file, std::string& content, const char* err, ExceptionSink* xsink) {
+    int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT || errno == ENOTDIR) {
+            return true;
+        }
+        xsink->raiseErrnoException(err, errno, "failed to read '%s'", file.c_str());
+        return false;
+    }
+    std::unique_ptr<FILE, int(*)(FILE*)> f(fdopen(fd, "r"), fclose);
+    if (!f) {
+        close(fd);
+        xsink->raiseErrnoException(err, ENOMEM, "failed to read '%s'", file.c_str());
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+        xsink->raiseException(err, "'%s' is not a regular file", file.c_str());
+        return false;
+    }
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f.get())) > 0) {
+        content.append(buf, n);
+    }
+    if (ferror(f.get())) {
+        xsink->raiseException(err, "failed to read '%s'", file.c_str());
+        return false;
+    }
+    return true;
+}
+
 //! The maximum depth of the alternates of an object database that libgit2 follows (GIT_ALTERNATES_MAX_DEPTH)
 static constexpr int QORE_GIT_ALTERNATES_MAX_DEPTH = 5;
 
@@ -495,7 +535,7 @@ static constexpr int QORE_GIT_ALTERNATES_MAX_DEPTH = 5;
 /** As libgit2 reads them: each line of \c info/alternates of the object directory that is not empty and does not
     start with \c "#" names an object directory, absolute or relative to the object directory, whose own alternates
     are followed to a depth of QORE_GIT_ALTERNATES_MAX_DEPTH; each is checked with \c QSEC_READ, as the objects of an
-    alternate are only read
+    alternate are only read, and so is the file itself
 */
 static bool checkAlternatesAccess(QoreSandboxManager* sm, const std::string& objects_dir, int depth,
         ExceptionSink* xsink) {
@@ -503,18 +543,10 @@ static bool checkAlternatesAccess(QoreSandboxManager* sm, const std::string& obj
         return true;
     }
     std::string file = objects_dir + "/info/alternates";
-    FILE* f = fopen(file.c_str(), "re");
-    if (!f) {
-        return true;  // no alternates
-    }
     std::string content;
-    {
-        std::unique_ptr<FILE, int(*)(FILE*)> fh(f, fclose);
-        char buf[4096];
-        size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-            content.append(buf, n);
-        }
+    if (!sm->filesystem().checkAccess(file.c_str(), QSEC_READ, xsink)
+        || !readRegularFile(file, content, "GIT-REPOSITORY-ERROR", xsink)) {
+        return false;
     }
     size_t start = 0;
     while (start < content.size()) {
@@ -551,8 +583,9 @@ static bool isUnusedGitEntry(const char* name) {
 
 //! Checks a git directory and what is in it against the file-system policy
 /** Its entries, and the names that are written there whether they exist or not, are checked with the given access
-    mode, and every symbolic link below it, as libgit2 follows it when it reads or writes. In \c objects the links of
-    the first two levels are checked: files below are replaced, never written.
+    mode, and every symbolic link below it, as libgit2 follows it when it reads or writes; a directory that a link
+    leads to is checked like one in the git directory. In \c objects the links of the first two levels are checked:
+    files below are replaced, never written.
 */
 static bool checkGitDirAccess(QoreSandboxManager* sm, std::string dir, int mode, ExceptionSink* xsink) {
     while (dir.size() > 1 && dir.back() == '/') {
@@ -570,14 +603,21 @@ static bool checkGitDirAccess(QoreSandboxManager* sm, std::string dir, int mode,
 
     // the directories to read, relative to the git directory, with their depth
     std::vector<std::pair<std::string, int>> todo = {{"", 0}};
+    // those that were read, as links can lead to them again: device, inode and what is done with what is in them
+    std::set<std::tuple<dev_t, ino_t, int>> visited;
     size_t count = 0;
     while (!todo.empty()) {
         std::string rel = todo.back().first;
         int depth = todo.back().second;
         todo.pop_back();
         std::unique_ptr<DIR, int(*)(DIR*)> d(opendir((dir + rel).c_str()), closedir);
-        if (!d) {
+        struct stat dst;
+        if (!d || fstat(dirfd(d.get()), &dst)) {
             continue;  // nothing there, or nothing that libgit2 can read, either
+        }
+        int kind = !depth ? 0 : (rel.compare(0, 8, "/objects") ? 1 : 2);
+        if (!visited.insert(std::make_tuple(dst.st_dev, dst.st_ino, kind)).second) {
+            continue;
         }
         while (struct dirent* e = readdir(d.get())) {
             if ((++count % 1000) == 0 && qore_check_cancel(xsink, "git repository access check")) {
@@ -598,6 +638,10 @@ static bool checkGitDirAccess(QoreSandboxManager* sm, std::string dir, int mode,
             }
             if ((!depth || type == DT_LNK) && !sm->filesystem().checkAccess(path.c_str(), mode, xsink)) {
                 return false;
+            }
+            struct stat st;
+            if (type == DT_LNK && !stat(path.c_str(), &st) && S_ISDIR(st.st_mode)) {
+                type = DT_DIR;
             }
             if (type == DT_DIR && (depth < 1 || name.compare(0, 9, "/objects/"))) {
                 todo.emplace_back(std::move(name), depth + 1);
@@ -645,40 +689,31 @@ static bool hasIncludeSection(const std::string& content) {
 
 //! Checks that a configuration file, if it exists, does not include others
 static bool checkConfigFile(const std::string& file, ExceptionSink* xsink) {
-    // not blocking: it can be anything
-    int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) {
-        if (errno == ENOENT || errno == ENOTDIR) {
-            return true;
-        }
-        xsink->raiseErrnoException("GIT-CONFIG-ERROR", errno, "failed to read '%s'", file.c_str());
-        return false;
-    }
-    std::unique_ptr<FILE, int(*)(FILE*)> f(fdopen(fd, "r"), fclose);
-    if (!f) {
-        close(fd);
-        xsink->raiseErrnoException("GIT-CONFIG-ERROR", ENOMEM, "failed to read '%s'", file.c_str());
-        return false;
-    }
-    struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
-        xsink->raiseException("GIT-CONFIG-ERROR", "'%s' is not a regular file", file.c_str());
-        return false;
-    }
     std::string content;
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f.get())) > 0) {
-        content.append(buf, n);
-    }
-    if (ferror(f.get())) {
-        xsink->raiseException("GIT-CONFIG-ERROR", "failed to read '%s'", file.c_str());
+    if (!readRegularFile(file, content, "GIT-CONFIG-ERROR", xsink)) {
         return false;
     }
     if (hasIncludeSection(content)) {
         xsink->raiseException("GIT-CONFIG-ERROR", "'%s' includes other configuration files, which is not possible in "
             "a sandbox", file.c_str());
         return false;
+    }
+    return true;
+}
+
+//! Checks the configuration files of a repository: that of the common directory and that of a working tree
+/** libgit2 reads the second one, too, if the first one has \c extensions.worktreeConfig
+
+    @param gitdir the git directory with a slash at the end
+    @param common the common directory with a slash at the end
+    @param own true if the files may not include others
+*/
+static bool checkConfigFiles(QoreSandboxManager* sm, const std::string& gitdir, const std::string& common, bool own,
+        ExceptionSink* xsink) {
+    for (const std::string& file : {common + "config", gitdir + "config.worktree"}) {
+        if (!sm->filesystem().checkAccess(file.c_str(), QSEC_READ, xsink) || (own && !checkConfigFile(file, xsink))) {
+            return false;
+        }
     }
     return true;
 }
@@ -705,28 +740,73 @@ static bool checkConfigBeforeOpen(QoreSandboxManager* sm, const char* path, Exce
     // the common directory of a linked working tree has the file
     std::string common = gitdir;
     std::string file = gitdir + "commondir";
-    if (!sm->filesystem().checkAccess(file.c_str(), QSEC_READ, xsink)) {
+    std::string line;
+    if (!sm->filesystem().checkAccess(file.c_str(), QSEC_READ, xsink)
+        || !readRegularFile(file, line, "GIT-REPOSITORY-ERROR", xsink)) {
         return false;
     }
-    {
-        std::unique_ptr<FILE, int(*)(FILE*)> f(fopen(file.c_str(), "re"), fclose);
-        char line[PATH_MAX + 1];
-        if (f && fgets(line, sizeof(line), f.get())) {
-            common = line;
-            common.erase(common.find_last_not_of(" \t\r\n") + 1);
-            if (common.empty() || common[0] != '/') {
-                common.insert(0, gitdir);
-            }
-            common += '/';
+    if (!line.empty()) {
+        line.resize(std::min(line.find('\n'), line.size()));
+        common = line;
+        common.erase(common.find_last_not_of(" \t\r\n") + 1);
+        if (common.empty() || common[0] != '/') {
+            common.insert(0, gitdir);
+        }
+        common += '/';
+    }
+    return checkConfigFiles(sm, gitdir, common, true, xsink);
+}
+
+//! Checks what is in the directory that git_repository_init() makes a git directory of
+/** libgit2 keeps what is there also if it is no repository yet: it follows links, and reads a configuration file. A
+    directory that is not there or empty needs no other rights than a new one.
+*/
+static bool checkInitDirectory(QoreSandboxManager* sm, const char* path, bool bare, ExceptionSink* xsink) {
+    // the directory as libgit2 chooses it
+    std::string gitdir = path;
+    while (gitdir.size() > 1 && gitdir.back() == '/') {
+        gitdir.pop_back();
+    }
+    if (!bare && (gitdir.size() < 5 || gitdir.compare(gitdir.size() - 5, 5, "/.git"))) {
+        gitdir += "/.git";
+    }
+    if (!sm->filesystem().checkAccess(gitdir.c_str(), QSEC_CREATE | QSEC_WRITE, xsink)) {
+        return false;
+    }
+    std::unique_ptr<DIR, int(*)(DIR*)> d(opendir(gitdir.c_str()), closedir);
+    if (!d) {
+        return true;
+    }
+    bool empty = true;
+    while (struct dirent* e = readdir(d.get())) {
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) {
+            empty = false;
+            break;
         }
     }
-    file = common + "config";
-    return sm->filesystem().checkAccess(file.c_str(), QSEC_READ, xsink) && checkConfigFile(file, xsink);
+    gitdir += '/';
+    return empty || (checkGitDirAccess(sm, gitdir, QORE_GIT_WRITE_ACCESS, xsink)
+        && checkConfigFiles(sm, gitdir, gitdir, true, xsink)
+        && checkAlternatesAccess(sm, gitdir + "objects", 1, xsink));
 }
 
 //! Returns true for a configuration variable with the path of a file that libgit2 reads
 static bool isPathConfig(const char* key) {
     return !strcasecmp(key, "core.excludesfile") || !strcasecmp(key, "core.attributesfile");
+}
+
+//! Checks the file that a configuration variable names (see isPathConfig()) against the file-system policy
+/** libgit2 replaces \c "~/" with the home directory of the user
+*/
+static bool checkPathConfig(QoreSandboxManager* sm, const char* value, ExceptionSink* xsink) {
+    if (!value || !*value) {
+        return true;
+    }
+    git_buf buf = {nullptr, 0, 0};
+    // a value that libgit2 cannot expand names no file; it is checked as it is
+    std::string path = git_config_parse_path(&buf, value) || !buf.ptr ? value : buf.ptr;
+    git_buf_dispose(&buf);
+    return sm->filesystem().checkAccess(path.c_str(), QSEC_READ, xsink);
 }
 
 //! Checks a local remote repository against the file-system policy of the sandbox
@@ -847,7 +927,8 @@ QoreGitRepository::QoreGitRepository(const char* path, ExceptionSink* xsink)
         return;
     }
     // the git directory, the working tree and the objects can be in other places than the path
-    if (smh && (!checkRepositoryAccess(smh.get(), m_repo, QSEC_READ, xsink) || setOwnConfig(m_repo, xsink))) {
+    if (smh && (!checkRepositoryAccess(smh.get(), m_repo, QSEC_READ, xsink) || setOwnConfig(m_repo, xsink)
+        || openObjects(xsink))) {
         git_repository_free(m_repo);
         m_repo = nullptr;
     }
@@ -867,15 +948,14 @@ QoreGitRepository::QoreGitRepository(const char* path, bool bare, ExceptionSink*
             }
             // a repository that is there already is written, wherever it is
             git_repository* repo = nullptr;
-            if ((!bare && !smh->filesystem().checkAccess((std::string(path) + "/.git").c_str(),
-                    QSEC_CREATE | QSEC_WRITE, xsink))) {
-                return;
-            }
             if (!git_repository_open_ext(&repo, path, GIT_REPOSITORY_OPEN_NO_SEARCH, nullptr)) {
                 std::unique_ptr<git_repository, void(*)(git_repository*)> rh(repo, git_repository_free);
                 if (!checkRepositoryAccess(smh.get(), repo, QORE_GIT_WRITE_ACCESS, xsink)) {
                     return;
                 }
+            }
+            if (!checkInitDirectory(smh.get(), path, bare, xsink)) {
+                return;
             }
         }
     }
@@ -884,7 +964,7 @@ QoreGitRepository::QoreGitRepository(const char* path, bool bare, ExceptionSink*
         git_raise_exception(xsink, "GIT-REPOSITORY-INIT-ERROR", rc, "failed to initialize git repository");
         return;
     }
-    if (m_own_config && setOwnConfig(m_repo, xsink)) {
+    if (m_own_config && (setOwnConfig(m_repo, xsink) || openObjects(xsink))) {
         git_repository_free(m_repo);
         m_repo = nullptr;
     }
@@ -1191,44 +1271,73 @@ int QoreGitRepository::setOwnConfig(git_repository* repo, ExceptionSink* xsink) 
     return rc < 0 ? git_raise_exception(xsink, "GIT-CONFIG-ERROR", rc, "failed to read the configuration") : 0;
 }
 
-bool QoreGitRepository::checkOwnConfig(ExceptionSink* xsink) {
-    if (m_in_memory) {
-        return true;  // configSet() has checked it
-    }
-    if (!checkConfigFile(std::string(git_repository_commondir(m_repo)) + "config", xsink)) {
-        return false;
-    }
-    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
-    if (const char* workdir = git_repository_workdir(m_repo)) {
-        // read as a configuration file, too
-        std::string file = std::string(workdir) + ".gitmodules";
-        if ((smh && !smh->filesystem().checkAccess(file.c_str(), QSEC_READ, xsink)) || !checkConfigFile(file, xsink)) {
-            return false;
-        }
-    }
-    if (!smh) {
-        return true;
-    }
+int QoreGitRepository::openObjects(ExceptionSink* xsink) {
+    git_odb* odb = nullptr;
+    int rc = git_repository_odb(&odb, m_repo);
+    git_odb_free(odb);  // the repository retains its own reference
+    return rc < 0 ? git_raise_exception(xsink, "GIT-REPOSITORY-ERROR", rc, "failed to open the object database") : 0;
+}
+
+bool QoreGitRepository::checkPatternFiles(QoreSandboxManager* sm, ExceptionSink* xsink) {
     git_config* c = nullptr;
     int rc = git_repository_config_snapshot(&c, m_repo);
     std::unique_ptr<git_config, void(*)(git_config*)> cfg(c, git_config_free);
     for (const char* key : {"core.excludesfile", "core.attributesfile"}) {
-        if (rc) {
-            break;
+        git_config_entry* e = nullptr;
+        if (!rc) {
+            rc = git_config_get_entry(&e, cfg.get(), key);
         }
-        git_buf buf = {nullptr, 0, 0};
-        rc = git_config_get_path(&buf, cfg.get(), key);
-        std::string path = rc || !buf.ptr ? "" : buf.ptr;
-        git_buf_dispose(&buf);
+        std::unique_ptr<git_config_entry, void(*)(git_config_entry*)> eh(e, git_config_entry_free);
         if (rc == GIT_ENOTFOUND) {
             rc = 0;
-        } else if (!path.empty() && !smh->filesystem().checkAccess(path.c_str(), QSEC_READ, xsink)) {
+            continue;
+        }
+        // a file that the configuration of the user or of the host names was not chosen in the repository
+        if (!rc && e->level >= GIT_CONFIG_LEVEL_LOCAL && !checkPathConfig(sm, e->value, xsink)) {
             return false;
         }
     }
     if (rc < 0) {
         git_raise_exception(xsink, "GIT-CONFIG-ERROR", rc, "failed to read the configuration");
         return false;
+    }
+    return true;
+}
+
+bool QoreGitRepository::checkCallAccess(ExceptionSink* xsink) {
+    if (m_in_memory) {
+        return true;  // configSet() has checked it
+    }
+    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+    if (!m_own_config && !smh) {
+        return true;
+    }
+    // the directory of a virtual repository is the module's own
+    bool policy = smh && !m_virtual;
+    if (policy) {
+        std::string common = git_repository_commondir(m_repo);
+        if (!checkConfigFiles(smh.get(), git_repository_path(m_repo), common, false, xsink)
+            || !checkAlternatesAccess(smh.get(), common + "objects", 1, xsink)) {
+            return false;
+        }
+    }
+    // before libgit2 reads the configuration with what it includes
+    if (m_own_config && !checkOwnConfig(smh.get(), xsink)) {
+        return false;
+    }
+    return !policy || checkPatternFiles(smh.get(), xsink);
+}
+
+bool QoreGitRepository::checkOwnConfig(QoreSandboxManager* sm, ExceptionSink* xsink) {
+    if (!checkConfigFile(std::string(git_repository_commondir(m_repo)) + "config", xsink)) {
+        return false;
+    }
+    if (const char* workdir = git_repository_workdir(m_repo)) {
+        // read as a configuration file, too
+        std::string file = std::string(workdir) + ".gitmodules";
+        if ((sm && !sm->filesystem().checkAccess(file.c_str(), QSEC_READ, xsink)) || !checkConfigFile(file, xsink)) {
+            return false;
+        }
     }
     return true;
 }
@@ -2100,7 +2209,7 @@ int QoreGitRepository::configSet(const char* key, const char* value, ExceptionSi
                     "sandbox", key);
                 return -1;
             }
-            if (isPathConfig(key) && *value && !smh->filesystem().checkAccess(value, QSEC_READ, xsink)) {
+            if (isPathConfig(key) && !checkPathConfig(smh.get(), value, xsink)) {
                 return -1;
             }
         }

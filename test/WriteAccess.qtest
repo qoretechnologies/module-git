@@ -116,11 +116,14 @@ class WriteAccessTest inherits QUnit::Test {
         }
         addTestCase("rights", \rightsTest());
         addTestCase("links in the git directory", \gitLinkTest());
+        addTestCase("links below a linked directory", \linkedDirectoryTest());
+        addTestCase("alternates that are added to an open repository", \alternatesTest());
         addTestCase("rules for files of the working tree", \fileRuleTest());
         addTestCase("untracked files of a stash", \untrackedTest());
         addTestCase("a file through a linked directory", \addTest());
         addTestCase("the status with a place that cannot be read", \statusTest());
         addTestCase("init", \initTest());
+        addTestCase("init with a part of a git directory", \initPartTest());
         addTestCase("repositories that are not on disk", \virtualTest());
         set_return_value(main());
     }
@@ -228,6 +231,7 @@ class WriteAccessTest inherits QUnit::Test {
             "sub read(Git::GitRepository repo) {" + Readers + "}\n"
             "sub pop(Git::GitRepository repo) { repo.stashPop(); }\n"
             "auto sub status(Git::GitRepository repo) { return repo.status(); }\n"
+            "auto sub lookup(Git::GitRepository repo, string id) { return repo.lookupCommit(id); }\n"
             "sub add(Git::GitRepository repo, string name) { repo.add(name); }\n"
             "sub virtual() { Git::GitRepository repo = Git::GitRepository::createVirtual();"
             "    repo.writeFileString('a', 'a'); repo.commit('a'); repo.createBranch('b'); repo.checkout('b');"
@@ -316,7 +320,8 @@ class WriteAccessTest inherits QUnit::Test {
         refused(p, path, "read-only core.worktree");
 
         # nothing is opened if a part cannot be read
-        foreach string part in ("git directory", "common directory", "core.worktree", "alternates") {
+        foreach string part in ("git directory", "common directory", "core.worktree", "alternates",
+                "file with the alternates of an alternate") {
             path = makeRepo("allowed");
             switch (part) {
                 case "git directory":
@@ -330,6 +335,14 @@ class WriteAccessTest inherits QUnit::Test {
                     break;
                 case "alternates":
                     write_file(path + "/.git/objects/info/alternates", makeRepo("denied") + "/.git/objects\n");
+                    break;
+                case "file with the alternates of an alternate":
+                    # it names no other object directory, but its content is not for the sandboxed code
+                    string names = makeRepo("denied") + "/names";
+                    write_file(names, "# no alternates\n");
+                    string other = makeRepo("ro");
+                    symlink(names, other + "/.git/objects/info/alternates");
+                    write_file(path + "/.git/objects/info/alternates", other + "/.git/objects\n");
                     break;
             }
             assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("open", path), "denied " + part);
@@ -449,6 +462,59 @@ class WriteAccessTest inherits QUnit::Test {
         symlink(dir + "/denied/hooks", path + "/.git/hooks");
         p.callFunction(writer("commit"), p.callFunction("open", path));
         assertEq("empty", trim((new Git::GitRepository(path)).log(1)[0].message), "hooks in another place");
+    }
+
+    linkedDirectoryTest() {
+        Program p = getProgram();
+        foreach string name in ("refs", "logs") {
+            foreach string part in ("heads", "main") {
+                string path = makeRepo("allowed");
+                string place = sprintf("%s/allowed/linked-%d", dir, ++n);
+                rename(path + "/.git/" + name, place);
+                symlink(place, path + "/.git/" + name);
+                # the directory leads to itself again
+                symlink(place, place + "/ring");
+                symlink(place, place + "/ring2");
+                p.callFunction(writer("createBranch"), p.callFunction("open", path));
+
+                string from = place + (name == "logs" ? "/refs/heads" : "/heads") + (part == "main" ? "/main" : "");
+                string there = sprintf("%s/ro/linked-%d", dir, n);
+                rename(from, there);
+                symlink(there, from);
+                unlink(place + "/ring");
+                unlink(place + "/ring2");
+                refused(p, path, sprintf("%s in another place with a read-only %s", name, part));
+            }
+        }
+    }
+
+    alternatesTest() {
+        string other = makeRepo("denied");
+        (new Git::GitRepository(other)).commit("invented");
+        string id = (new Git::GitRepository(other)).headCommitId();
+        string readable = makeRepo("ro");
+        (new Git::GitRepository(readable)).commit("other");
+        string readable_id = (new Git::GitRepository(readable)).headCommitId();
+        Program p = getProgram();
+        foreach bool lent in ((False, True)) {
+            string path = makeRepo("allowed");
+            string file = path + "/.git/objects/info/alternates";
+            Git::GitRepository repo = lent ? new Git::GitRepository(path) : p.callFunction("open", path);
+            write_file(file, other + "/.git/objects\n");
+            foreach string func in ("read", "status", writer("commit")) {
+                assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), (func, repo));
+            }
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("lookup", repo, id));
+            unlink(file);
+            p.callFunction("read", repo);
+            # the alternates that a repository has when it is opened are used
+            if (!lent) {
+                repo = p.callFunction("open", path);
+                write_file(file, readable + "/.git/objects\n");
+                assertThrows("GIT-COMMIT-ERROR", "not found", \p.callFunction(), ("lookup", repo, readable_id));
+                assertEq(readable_id, p.callFunction("lookup", p.callFunction("open", path), readable_id).id);
+            }
+        }
     }
 
     fileRuleTest() {
@@ -606,6 +672,59 @@ class WriteAccessTest inherits QUnit::Test {
             assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("init", path, False), "init " + path);
         }
         assertEq(before, picture(dir), "nothing changed");
+    }
+
+    initPartTest() {
+        Program p = getProgram();
+        foreach bool bare in ((False, True)) {
+            code part = string sub (string name) {
+                string path = sprintf("%s/allowed/part-%s-%d", dir, name, ++n);
+                mkdir(path);
+                if (!bare) {
+                    mkdir(path + "/.git");
+                }
+                return path;
+            };
+            string sub_dir = bare ? "" : "/.git";
+            foreach string name in ("refs", "objects", "HEAD", "config", "refs/heads", "logs") {
+                foreach string place in ("ro", "denied") {
+                    string there = sprintf("%s/%s/part-%d", dir, place, ++n);
+                    if (name == "HEAD" || name == "config") {
+                        write_file(there, "");
+                    } else {
+                        mkdir(there);
+                    }
+                    string path = part(place);
+                    if (name =~ /\//) {
+                        mkdir(path + sub_dir + "/refs");
+                    }
+                    symlink(there, path + sub_dir + "/" + name);
+                    hash<string, string> before = picture(dir);
+                    assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("init", path, bare), name);
+                    if (!bare) {
+                        assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("init", path + "/.git", bare),
+                            name);
+                    }
+                    assertEq(before, picture(dir), name + ": nothing changed");
+                }
+            }
+
+            write_file(dir + "/denied/inc", "[test]\n\tsecret = invented\n");
+            string path = part("include");
+            write_file(path + sub_dir + "/config", "[include]\n\tpath = " + dir + "/denied/inc\n");
+            assertThrows("GIT-CONFIG-ERROR", "includes", p.getCallReference("init"), (path, bare));
+            assertFalse(is_file(path + sub_dir + "/HEAD"));
+
+            path = part("good");
+            mkdir(path + sub_dir + "/refs");
+            write_file(path + sub_dir + "/config", "[test]\n\tkey = own\n");
+            assertEq("own", p.callFunction("init", path, bare).configGet("test.key"));
+
+            # a directory that is there, but empty, needs no more rights than a new one
+            path = part("empty");
+            Program w = getProgram(NOTHING, {path: QSEC_WRITE | QSEC_CREATE});
+            w.callFunction("init", path, bare);
+        }
     }
 
     virtualTest() {

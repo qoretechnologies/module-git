@@ -77,6 +77,8 @@ class OwnConfigTest inherits QUnit::Test {
             "    'virtual': err(auto sub () { return p.callFunction('get', virt, 'user.name'); }),\n"
             "    'fetch, own': err(auto sub () { p.callFunction('fetch', own, 'short'); return 'fetched'; }),\n"
             "    'fetch, mine': err(auto sub () { mine.fetch('short'); return 'fetched'; }),\n"
+            "    'reported, lent': err(auto sub () { return exists p.callFunction('status', mine){'ignored.txt'}; }),\n"
+            "    'reported, own': err(auto sub () { return exists p.callFunction('status', own){'ignored.txt'}; }),\n"
             "}.pairIterator();\n";
     }
 
@@ -93,8 +95,11 @@ class OwnConfigTest inherits QUnit::Test {
         addTestCase("a repository that includes another file", \includeTest());
         addTestCase("sections that include", \sectionTest());
         addTestCase("a file that changes after the opening", \changeTest());
+        addTestCase("a file that becomes a link after the opening", \linkTest());
+        addTestCase("the configuration file of a working tree", \worktreeTest());
         addTestCase("a repository that was lent", \lentTest());
         addTestCase("files with patterns", \patternTest());
+        addTestCase("files with patterns in the home directory", \homeTest());
         addTestCase("files that are no configuration", \noFileTest());
         addTestCase("a command for SSH", \sshTest());
         addTestCase("virtual repositories", \virtualTest());
@@ -239,6 +244,67 @@ class OwnConfigTest inherits QUnit::Test {
         assertEq(config, File::readTextFile(path + "/.git/config"));
     }
 
+    linkTest() {
+        Program p = getProgram();
+        foreach bool lent in ((False, True)) {
+            string path = makeRepo();
+            Git::GitRepository repo = lent ? new Git::GitRepository(path) : p.callFunction("open", path);
+            string config = File::readTextFile(path + "/.git/config");
+            # a configuration file without includes in a place that the policy denies
+            string there = sprintf("%s/outside/config-%y", dir, lent);
+            write_file(there, config + "[test]\n\tsecret = invented\n");
+            foreach string name in ("config", "config.worktree") {
+                string file = path + "/.git/" + name;
+                if (is_file(file)) {
+                    unlink(file);
+                }
+                symlink(there, file);
+                assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("get", repo, "test.secret"), name);
+                assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("status", repo), name);
+                assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("commit", repo), name);
+                unlink(file);
+                write_file(path + "/.git/config", config);
+            }
+            assertEq("own", p.callFunction("get", repo, "test.both"));
+            # a link to a place that can be read
+            write_file(dir + "/allowed/config", config + "[test]\n\tother = linked\n");
+            unlink(path + "/.git/config");
+            symlink(dir + "/allowed/config", path + "/.git/config");
+            assertEq("linked", p.callFunction("get", repo, "test.other"));
+        }
+    }
+
+    worktreeTest() {
+        Program p = getProgram();
+        string path = makeRepo("[extensions]\n\tworktreeConfig = true\n");
+        # libgit2 reads it when it opens the repository
+        write_file(path + "/.git/config.worktree", includeSection());
+        assertEq("invented", (new Git::GitRepository(path)).configGet("test.secret"));
+        assertThrows("GIT-CONFIG-ERROR", "includes", p.getCallReference("open"), path);
+        write_file(path + "/.git/config.worktree", "[test]\n\tboth = tree\n");
+        # the configuration is that of the repository's file only
+        assertEq("own", p.callFunction("get", p.callFunction("open", path), "test.both"));
+    }
+
+    homeTest() {
+        # libgit2 replaces "~/"; without that, it is a path in the current directory
+        Program p = getProgram();
+        string cwd = getcwd();
+        chdir(dir + "/allowed");
+        on_exit chdir(cwd);
+        foreach string key in ("core.excludesFile", "core.attributesFile") {
+            string path = makeRepo();
+            foreach Git::GitRepository repo in ((p.callFunction("open", path), new Git::GitRepository(path))) {
+                assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("set", repo, key, "~/not-there"), key);
+                p.callFunction("set", repo, key, "not-there");
+            }
+            # the file of a repository that was lent
+            Git::GitRepository repo(makeRepo(sprintf("[core]\n\t%s = ~/not-there\n", key.substr(5))));
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("status", repo), key);
+            repo.status();
+        }
+    }
+
     lentTest() {
         Program p = getProgram();
         Git::GitRepository repo(makeRepo(includeSection()));
@@ -286,6 +352,11 @@ class OwnConfigTest inherits QUnit::Test {
         assertEq(0, system("mkfifo " + path + "/.git/config"));
         assertThrows("GIT-CONFIG-ERROR", "not a regular file", p.getCallReference("open"), path);
         unlink(path + "/.git/config");
+        foreach string name in ("commondir", "objects/info/alternates") {
+            string other = makeRepo();
+            assertEq(0, system("mkfifo " + other + "/.git/" + name));
+            assertThrows("GIT-REPOSITORY-ERROR", "not a regular file", p.getCallReference("open"), other);
+        }
         mkdir(path + "/.git/config");
         assertThrows("GIT-CONFIG-ERROR", "not a regular file", p.getCallReference("open"), path);
         rmdir(path + "/.git/config");
@@ -340,7 +411,9 @@ class OwnConfigTest inherits QUnit::Test {
             + "[remote \"short\"]\n\turl = invented-short:repo\n");
         string remote = makeRepo();
         write_file(dir + "/home/.gitconfig", sprintf("[user]\n\tname = User\n[url \"%s\"]\n"
-            "\tinsteadOf = invented-short:repo\n", remote));
+            "\tinsteadOf = invented-short:repo\n[core]\n\texcludesFile = %s/outside/patterns\n", remote, dir));
+        write_file(dir + "/outside/patterns", "ignored.txt\n");
+        write_file(path + "/ignored.txt", "x");
         write_file(dir + "/home/s.q", UserScript);
         string qore_bin = ENV.QORE_BIN ?? ENV.QORE_BINARY ?? QORE_ARGV[0] ?? "qore";
         File f();
@@ -359,6 +432,9 @@ class OwnConfigTest inherits QUnit::Test {
             "virtual": "null",
             "fetch, own": "NETWORK-ACCESS-DENIED",
             "fetch, mine": "\"fetched\"",
+            # the user, not the repository, names the file with the patterns: the sandbox is not asked for it
+            "reported, lent": "False",
+            "reported, own": "True",
         }, (map {$1.split("=")[0]: $1.split("=")[1]}, out.split(";"), $1.val()));
     }
 }

@@ -108,12 +108,32 @@ private:
     */
     DLLLOCAL int setOwnConfig(git_repository* repo, ExceptionSink* xsink);
 
-    //! Checks the configuration of a repository that sandboxed code opened, which can change at any time
-    /** It must not name a file that the policy of the caller does not permit; m_lock must be held
+    //! Opens the object database, which reads the alternates; they are not read again later
+    /** Called when the alternates have been checked: libgit2 would open it at its first use
+
+        @return 0 for OK, -1 with an exception raised
+    */
+    DLLLOCAL int openObjects(ExceptionSink* xsink);
+
+    //! Checks what can change in an open repository at any time; m_lock must be held
+    /** For each call of sandboxed code, also with a repository that it was lent: the configuration files and the
+        alternates are asked for at the policy of the caller
+
+        @return true if the repository can be used, false with an exception raised otherwise
+    */
+    DLLLOCAL bool checkCallAccess(ExceptionSink* xsink);
+
+    //! Checks the configuration of a repository that sandboxed code opened: it must not include other files
+    /** @param sm the policy of the caller, if there is one
 
         @return true if it can be used, false with an exception raised otherwise
     */
-    DLLLOCAL bool checkOwnConfig(ExceptionSink* xsink);
+    DLLLOCAL bool checkOwnConfig(QoreSandboxManager* sm, ExceptionSink* xsink);
+
+    //! Checks the files with patterns that the configuration of the repository names against the policy
+    /** @return true if they can be read, false with an exception raised otherwise
+    */
+    DLLLOCAL bool checkPatternFiles(QoreSandboxManager* sm, ExceptionSink* xsink);
 
     //! Checks that the repo is open and that its configuration can be used
     DLLLOCAL bool checkRepo(ExceptionSink* xsink) {
@@ -121,7 +141,7 @@ private:
             xsink->raiseException("GIT-REPOSITORY-ERROR", "repository has been closed");
             return false;
         }
-        return !m_own_config || checkOwnConfig(xsink);
+        return checkCallAccess(xsink);
     }
 
 protected:
