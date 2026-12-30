@@ -203,10 +203,14 @@ int stream_connect_intern(QoreGitSocketStream* st, ExceptionSink* xsink) {
     const int connect_timeout = stream_get_connect_timeout(st->parent);
     int error = -1;
     for (const struct addrinfo* ai = info; ai; ai = ai->ai_next) {
-        int s = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        int s = q_socket_cloexec(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s < 0) {
             continue;
         }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+        int on = 1;
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
         error = stream_connect_address(s, ai, connect_timeout);
         if (!error) {
             if (stream_get_timeout(st->parent) && !connect_timeout && stream_set_nonblocking(s)) {
@@ -257,16 +261,23 @@ int stream_wait(QoreGitSocketStream* st, short events) {
     return poll(&fd, 1, stream_get_timeout(st->parent));
 }
 
+//! The flags for sending: no signal if the peer has closed the connection (see also SO_NOSIGPIPE)
+#ifdef MSG_NOSIGNAL
+constexpr int StreamSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int StreamSendFlags = 0;
+#endif
+
 ssize_t stream_write(git_stream* stream, const char* data, size_t len, int flags) {
     QoreGitSocketStream* st = reinterpret_cast<QoreGitSocketStream*>(stream);
-    ssize_t rc = send(st->s, data, len, MSG_NOSIGNAL);
+    ssize_t rc = send(st->s, data, len, StreamSendFlags);
     if (rc < 0 && stream_get_timeout(st->parent) && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         int ready = stream_wait(st, POLLOUT);
         if (!ready) {
             stream_error("could not write to socket: timed out");
             return StreamTimeout;
         }
-        rc = ready == 1 ? send(st->s, data, len, MSG_NOSIGNAL) : -1;
+        rc = ready == 1 ? send(st->s, data, len, StreamSendFlags) : -1;
     }
     if (rc < 0) {
         stream_error(std::string("error sending data to socket: ") + strerror(errno));

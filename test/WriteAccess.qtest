@@ -117,6 +117,9 @@ class WriteAccessTest inherits QUnit::Test {
         addTestCase("rights", \rightsTest());
         addTestCase("links in the git directory", \gitLinkTest());
         addTestCase("links below a linked directory", \linkedDirectoryTest());
+        addTestCase("linked working trees in other places", \linkedTreesTest());
+        addTestCase("linked working trees with a named pipe", \linkedTreePipeTest());
+        addTestCase("linked working trees that can be read", \allowedTreesTest());
         addTestCase("alternates that are added to an open repository", \alternatesTest());
         addTestCase("rules for files of the working tree", \fileRuleTest());
         addTestCase("untracked files of a stash", \untrackedTest());
@@ -152,6 +155,9 @@ class WriteAccessTest inherits QUnit::Test {
             } else if (is_dir(p)) {
                 h{prefix + name} = "directory";
                 h += picture(p, prefix + name + "/");
+            } else if (hstat(p).type != "REGULAR") {
+                # a named pipe cannot be read
+                h{prefix + name} = hstat(p).type;
             } else {
                 h{prefix + name} = SHA256(File::readBinaryFile(p));
             }
@@ -212,6 +218,207 @@ class WriteAccessTest inherits QUnit::Test {
         map write_file(tree + "/" + $1.key, $1.value),
             {"file.txt": "v1", "changed.txt": "same", "new.txt": "new"}.pairIterator();
         return tree;
+    }
+
+    #! makes an entry for a linked working tree in the git directory of a repository
+    private static string addEntry(string path, string gitdir, string name = "w") {
+        string dir = path + "/.git/worktrees";
+        if (!is_dir(dir)) {
+            mkdir(dir);
+        }
+        string entry = dir + "/" + name;
+        mkdir(entry);
+        write_file(entry + "/gitdir", gitdir);
+        write_file(entry + "/commondir", "../..\n");
+        write_file(entry + "/HEAD", "ref: refs/heads/main\n");
+        return entry;
+    }
+
+    #! the operations that look at the linked working trees are refused, each with the same words, and change nothing
+    /** @return the text of the refusals
+    */
+    private string treesRefused(Program p, string path, string what, string err = "FILESYSTEM-ACCESS-DENIED") {
+        hash<string, string> before = picture(dir);
+        hash<string, bool> descs = {};
+        foreach Git::GitRepository repo in (p.callFunction("open", path), new Git::GitRepository(path)) {
+            foreach string name in ("deleteBranch", "checkout") {
+                try {
+                    p.callFunction(writer(name), repo);
+                    fail(what + ": " + name);
+                } catch (hash<ExceptionInfo> ex) {
+                    assertEq(err, ex.err, what + ": " + name);
+                    descs{ex.desc} = True;
+                }
+            }
+            # an operation that does not look at them works
+            p.callFunction("read", repo);
+        }
+        assertEq(1, descs.size(), what + ": one text");
+        assertEq(before, picture(dir), what + ": nothing changed");
+        return descs.firstKey();
+    }
+
+    linkedTreesTest() {
+        Program p = getProgram();
+        string denied = makeRepo("denied");
+        hash<string, bool> descs = {};
+        # the answer is the same for each HEAD there
+        foreach string branch in ("ahead", "main") {
+            write_file(denied + "/.git/HEAD", "ref: refs/heads/" + branch + "\n");
+            hash<string, code<string(string)>> gitdirs = {
+                "absolute": string sub (string path) { return denied + "/.git\n"; },
+                "white space at the end": string sub (string path) { return denied + "/.git \t\r\n\n"; },
+                "upper case": string sub (string path) { return denied + "/.GIT"; },
+                "git directory": string sub (string path) { return denied + "/.git/.git"; },
+                "relative": string sub (string path) {
+                    return "../../../../../denied/" + basename(denied) + "/.git\n";
+                },
+            };
+            foreach hash<auto> i in (gitdirs.pairIterator()) {
+                string path = makeRepo("allowed");
+                code<string(string)> get = i.value;
+                addEntry(path, get(path));
+                descs{treesRefused(p, path, i.key + ", " + branch)} = True;
+            }
+
+            # the second of two
+            string path = makeRepo("allowed");
+            addEntry(path, makeRepo("allowed") + "/.git", "a");
+            addEntry(path, denied + "/.git", "b");
+            descs{treesRefused(p, path, "one of two, " + branch)} = True;
+
+            # a working tree in an allowed place whose git directory is not
+            path = makeRepo("allowed");
+            string tree = sprintf("%s/allowed/tree-%d", dir, ++n);
+            mkdir(tree);
+            write_file(tree + "/.git", "gitdir: " + denied + "/.git\n");
+            addEntry(path, tree + "/.git\n");
+            descs{treesRefused(p, path, "git directory of a working tree, " + branch)} = True;
+
+            # the entry, and all of them, as a link; the relative path starts at the link, not at its target
+            foreach bool all in (False, True) {
+                path = makeRepo("allowed");
+                string other = makeRepo("denied");
+                string entry = addEntry(other, denied + "/.git\n");
+                if (all) {
+                    symlink(dirname(entry), path + "/.git/worktrees");
+                } else {
+                    mkdir(path + "/.git/worktrees");
+                    symlink(entry, path + "/.git/worktrees/w");
+                }
+                descs{treesRefused(p, path, (all ? "all" : "one") + " as a link, " + branch)} = True;
+            }
+            path = makeRepo("allowed");
+            string far = sprintf("%s/allowed/far-%d", dir, ++n);
+            map mkdir($1), (far, far + "/1", far + "/1/2", far + "/1/2/3", far + "/1/2/3/4", far + "/1/2/3/4/w");
+            string entry = addEntry(path, "../../../../../denied/" + basename(denied) + "/.git\n");
+            map rename(entry + "/" + $1, far + "/1/2/3/4/w/" + $1), ("gitdir", "commondir", "HEAD");
+            rmdir(entry);
+            symlink(far + "/1/2/3/4/w", entry);
+            descs{treesRefused(p, path, "relative through a link, " + branch)} = True;
+
+            # one of the files as a link
+            foreach string name in ("gitdir", "commondir", "HEAD") {
+                path = makeRepo("allowed");
+                entry = addEntry(path, makeRepo("allowed") + "/.git\n");
+                unlink(entry + "/" + name);
+                symlink(denied + "/.git/HEAD", entry + "/" + name);
+                descs{treesRefused(p, path, name + " as a link, " + branch)} = True;
+            }
+
+            # libgit2 opens the repository in the git directory, if there is one
+            path = makeRepo("allowed");
+            write_file(path + "/.git/.git", "gitdir: " + denied + "/.git\n");
+            descs{treesRefused(p, path, "a repository in the git directory, " + branch)} = True;
+        }
+        assertEq(1, descs.size(), "one text for all");
+        assertFalse(descs.firstKey() =~ /denied\/|repo-|tree-/, "no path");
+
+        # code without a sandbox can use it
+        write_file(denied + "/.git/HEAD", "ref: refs/heads/main\n");
+        string path = makeRepo("allowed");
+        addEntry(path, denied + "/.git\n");
+        Git::GitRepository repo(path);
+        repo.checkout("ahead");
+        repo.deleteBranch("side");
+        assertEq(("ahead", "main"), sort(repo.branches()));
+    }
+
+    linkedTreePipeTest() {
+        Program p = getProgram();
+        foreach string name in ("gitdir", "commondir") {
+            string path = makeRepo("allowed");
+            string entry = addEntry(path, makeRepo("allowed") + "/.git\n");
+            unlink(entry + "/" + name);
+            assertEq(0, system("mkfifo " + entry + "/" + name));
+            pipeRefused(p, path, name);
+        }
+        # in the repository of the working tree
+        foreach string name in ("gitdir", "commondir", "config") {
+            string path = makeRepo("allowed");
+            string other = makeRepo("allowed");
+            addEntry(path, other + "/.git\n");
+            if (is_file(other + "/.git/" + name)) {
+                unlink(other + "/.git/" + name);
+            }
+            assertEq(0, system("mkfifo " + other + "/.git/" + name));
+            pipeRefused(p, path, name + " of the working tree", name == "config" ? "GIT-CONFIG-ERROR" : NOTHING);
+        }
+        # a directory in which HEAD is no file is not a repository, so it is not opened
+        string path = makeRepo("allowed");
+        string other = makeRepo("allowed");
+        addEntry(path, other + "/.git\n");
+        unlink(other + "/.git/HEAD");
+        assertEq(0, system("mkfifo " + other + "/.git/HEAD"));
+        Git::GitRepository repo = p.callFunction("open", path);
+        p.callFunction(writer("checkout"), repo);
+        assertEq("ahead", repo.currentBranch());
+    }
+
+    #! the operations are refused and do not wait for a writer
+    private pipeRefused(Program p, string path, string what, *string err) {
+        foreach Git::GitRepository repo in (p.callFunction("open", path), new Git::GitRepository(path)) {
+            foreach string name in ("deleteBranch", "checkout") {
+                assertThrows(err ?? "GIT-REPOSITORY-ERROR", "not a regular file", \p.callFunction(),
+                    (writer(name), repo), what + ": " + name);
+            }
+            assertEq(("ahead", "main", "side"), sort(repo.branches()), what);
+            assertEq("main", repo.currentBranch(), what);
+        }
+    }
+
+    allowedTreesTest() {
+        Program p = getProgram();
+        foreach string place in ("allowed", "ro") {
+            foreach bool lent in (False, True) {
+                foreach string name in ("deleteBranch", "checkout") {
+                    string path = makeRepo("allowed");
+                    linkedTree(path, place);
+                    addEntry(path, makeRepo(place) + "/.git\n", "other");
+                    addEntry(path, "", "empty");
+                    addEntry(path, dir + "/denied/nothing\n", "no-repository");
+                    write_file(path + "/.git/worktrees/file", "");
+                    Git::GitRepository repo = lent ? new Git::GitRepository(path) : p.callFunction("open", path);
+                    p.callFunction(writer(name), repo);
+                    string what = sprintf("%s, %s, %s", name, place, lent ? "lent" : "opened");
+                    if (name == "checkout") {
+                        assertEq("ahead", repo.currentBranch(), what);
+                        assertEq("v2", File::readTextFile(path + "/file.txt"), what);
+                    } else {
+                        assertEq(("main", "side"), sort(repo.branches()), what);
+                    }
+                }
+            }
+        }
+        # a branch that is checked out in one
+        string path = makeRepo("allowed");
+        linkedTree(path, "allowed");
+        write_file(path + "/.git/worktrees/w/HEAD", "ref: refs/heads/ahead\n");
+        hash<string, string> before = picture(dir);
+        Git::GitRepository repo = p.callFunction("open", path);
+        assertThrows("GIT-BRANCH-ERROR", "linked repository", \p.callFunction(), (writer("deleteBranch"), repo));
+        assertThrows("GIT-CHECKOUT-ERROR", "another working tree", \p.callFunction(), (writer("checkout"), repo));
+        assertEq(before, picture(dir));
     }
 
     #! returns a sandboxed Program with a function for each operation

@@ -225,8 +225,12 @@ printf("HEAD: %s\n", repo.headCommitId());
       @ref stashPop(), @ref unstage(), @ref writeFile() and @ref writeFileString(); @ref init() needs the rights to
       write and create, and all of them if the git directory is there already and not empty
     - symbolic links in these directories count with the place that they lead to, and what is in a directory that a link
-      leads to is checked as well; the \c hooks, \c lfs, \c modules and \c worktrees directories are not used;
-      a directory that cannot be read raises \c GIT-REPOSITORY-ERROR
+      leads to is checked as well; the \c hooks, \c lfs and \c modules directories are not used; a directory that
+      cannot be read raises \c GIT-REPOSITORY-ERROR; in the \c objects directory, a link below its subdirectories
+      (a link in place of a single object or pack file) is not checked and is followed when the object is read
+    - @ref deleteBranch(), and @ref checkout() of a branch, look at the linked working trees of the repository, as a
+      branch that is checked out in one of them is refused: they need the right to read the git directories of all of
+      them, wherever they are
     - @ref checkout(), a fast-forward @ref merge(), @ref stash() and @ref stashPop() also need these rights for each
       file that they change, and @ref add() needs the right to read the file
 

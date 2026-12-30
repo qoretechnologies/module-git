@@ -314,6 +314,9 @@ class OwnConfigTest inherits QUnit::Test {
         assertEq("own", p.callFunction("get", repo, "test.both"));
         assertEq("own", p.callFunction("get", repo, "TEST.Sub.BOTH"));
         assertNothing(p.callFunction("get", repo, "test.sub.both"));
+        # a name that is not valid is an error, as for the owner
+        assertThrows("GIT-CONFIG-ERROR", \repo.configGet(), "abc");
+        assertThrows("GIT-CONFIG-ERROR", \p.callFunction(), ("get", repo, "abc"));
         assertThrows("GIT-CONFIG-ERROR", "cannot be included", \p.callFunction(),
             ("set", repo, "include.path", dir + "/outside/inc"));
         # the owner's configuration stays usable
@@ -352,11 +355,19 @@ class OwnConfigTest inherits QUnit::Test {
         assertEq(0, system("mkfifo " + path + "/.git/config"));
         assertThrows("GIT-CONFIG-ERROR", "not a regular file", p.getCallReference("open"), path);
         unlink(path + "/.git/config");
-        foreach string name in ("commondir", "objects/info/alternates") {
+        foreach string name in ("commondir", "gitdir", "objects/info/alternates") {
             string other = makeRepo();
             assertEq(0, system("mkfifo " + other + "/.git/" + name));
             assertThrows("GIT-REPOSITORY-ERROR", "not a regular file", p.getCallReference("open"), other);
+            # the same with a git directory in another place
+            rename(other + "/.git", other + "/moved");
+            write_file(other + "/.git", "gitdir: moved\n");
+            assertThrows("GIT-REPOSITORY-ERROR", "not a regular file", p.getCallReference("open"), other);
         }
+        # directories of a working tree can have these names
+        string named = makeRepo();
+        map mkdir(named + "/" + $1), ("commondir", "gitdir");
+        assertEq({}, p.callFunction("status", p.callFunction("open", named)));
         mkdir(path + "/.git/config");
         assertThrows("GIT-CONFIG-ERROR", "not a regular file", p.getCallReference("open"), path);
         rmdir(path + "/.git/config");
