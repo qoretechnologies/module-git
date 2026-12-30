@@ -28,6 +28,7 @@
 #include "QoreGitRepository.h"
 #include "QoreGitMemoryODB.h"
 #include "QoreGitMemoryRefDB.h"
+#include "QoreGitStream.h"
 
 #include <qore/QoreSandboxManager.h>
 
@@ -274,152 +275,6 @@ static bool validateRemoteUrl(const char* url, ExceptionSink* xsink) {
         return false;
     }
     return true;
-}
-
-//! Parses host and port from a git remote URL
-/** Handles the network transports (https, http, git, ssh, and scp-like
-    `[user@]host:path`). Returns false for local/file:// transports (no network
-    connection is made) or if no host can be extracted.
-
-    @return true if a network host was extracted into @a host / @a port
-*/
-static bool parseRemoteHostPort(const char* url, std::string& host, int& port) {
-    if (!url || !*url) {
-        return false;
-    }
-    std::string u(url);
-    // local path or file:// transport — no network connection
-    if (u[0] == '/' || u[0] == '.' || !u.compare(0, 7, "file://")) {
-        return false;
-    }
-
-    int default_port;
-    std::string rest;
-    size_t scheme_end = u.find("://");
-    if (scheme_end != std::string::npos) {
-        std::string scheme = u.substr(0, scheme_end);
-        rest = u.substr(scheme_end + 3);
-        if (scheme == "https") {
-            default_port = 443;
-        } else if (scheme == "http") {
-            default_port = 80;
-        } else if (scheme == "git") {
-            default_port = 9418;
-        } else if (scheme == "ssh") {
-            default_port = 22;
-        } else {
-            default_port = 0;  // unknown scheme: best-effort, still resolve host
-        }
-    } else {
-        // scp-like syntax: [user@]host:path (ssh transport); ':' separates the
-        // path, not a port
-        rest = u;
-        default_port = 22;
-        size_t at = rest.find('@');
-        if (at != std::string::npos) {
-            rest = rest.substr(at + 1);
-        }
-        size_t colon = rest.find(':');
-        host = (colon == std::string::npos) ? rest : rest.substr(0, colon);
-        port = default_port;
-        return !host.empty();
-    }
-
-    // strip optional userinfo (before the first '@', and before any '/')
-    size_t slash = rest.find('/');
-    size_t at = rest.find('@');
-    if (at != std::string::npos && (slash == std::string::npos || at < slash)) {
-        rest = rest.substr(at + 1);
-    }
-    // host[:port] ends at the first '/'
-    size_t end = rest.find('/');
-    std::string hostport = (end == std::string::npos) ? rest : rest.substr(0, end);
-
-    if (!hostport.empty() && hostport[0] == '[') {
-        // bracketed IPv6 literal: [addr]:port
-        size_t rb = hostport.find(']');
-        if (rb == std::string::npos) {
-            return false;
-        }
-        host = hostport.substr(1, rb - 1);
-        port = (rb + 1 < hostport.size() && hostport[rb + 1] == ':')
-            ? atoi(hostport.c_str() + rb + 2) : default_port;
-    } else {
-        size_t colon = hostport.rfind(':');
-        if (colon != std::string::npos && hostport.find(':') == colon) {
-            host = hostport.substr(0, colon);
-            port = atoi(hostport.c_str() + colon + 1);
-            if (port <= 0) {
-                port = default_port;
-            }
-        } else {
-            host = hostport;
-            port = default_port;
-        }
-    }
-    return !host.empty();
-}
-
-//! Best-effort pre-flight network sandbox check before libgit2 connects
-/** Enforces QoreNetworkSecurityManager policy (SSRF / private-network /
-    cloud-metadata blocking, IP allow/deny) on the remote's resolved addresses,
-    mirroring how checkFsAccess() enforces filesystem policy.
-
-    This is advisory: libgit2 performs its own independent DNS resolution and
-    connection, so DNS rebinding between this check and libgit2's connect, HTTP
-    redirects, and proxies are not covered. Coarse all-or-nothing network control
-    remains enforced by the QDOM_NETWORK functional domain. When no sandbox
-    manager is active this is a zero-overhead fast path.
-
-    @return true if the connection is permitted (or unverifiable but no sandbox
-    is active), false with an exception raised otherwise
-*/
-static bool checkNetAccess(const char* url, ExceptionSink* xsink) {
-    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
-    if (!smh) {
-        return true;  // no sandbox: fast path, no DNS overhead
-    }
-
-    std::string host;
-    int port = 0;
-    if (!parseRemoteHostPort(url, host, port)) {
-        return true;  // local/file transport: no network connection to police
-    }
-
-    char portstr[16];
-    snprintf(portstr, sizeof(portstr), "%d", port > 0 ? port : 443);
-
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    struct addrinfo* res = nullptr;
-    int gai = getaddrinfo(host.c_str(), portstr, &hints, &res);
-    if (gai != 0 || !res) {
-        if (res) {
-            freeaddrinfo(res);
-        }
-        // A sandbox is active but the destination cannot be verified: fail
-        // closed (deny-by-default is the sandbox contract).
-        xsink->raiseException("NETWORK-ACCESS-DENIED",
-            "cannot resolve remote host '%s' to verify network sandbox policy: %s",
-            host.c_str(), gai_strerror(gai));
-        return false;
-    }
-
-    QoreNetworkSecurityManager& nsm = smh->network();
-    bool allowed = true;
-    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
-        // checkConnect() on the resolved address is the authoritative,
-        // SSRF-defeating check (handles blockPrivateNetworks / CIDR rules)
-        if (!nsm.checkConnect(ai->ai_addr, ai->ai_addrlen, QSEC_NET_TCP, xsink)) {
-            allowed = false;
-            break;  // exception already raised
-        }
-    }
-    freeaddrinfo(res);
-    return allowed;
 }
 
 //! Returns true if \a url starts with \a prefix, ignoring the case of ASCII letters
@@ -832,8 +687,10 @@ static bool checkLocalRemoteAccess(QoreSandboxManager* sm, const std::string& pa
 //! Checks the URL of a remote against the policy of the sandbox before libgit2 connects to it
 /** A repository that libgit2 reaches with its local transport reads (and for a push, writes) the file system: it is
     checked against the file-system policy of an active sandbox (see checkLocalRemoteAccess()) with \c QSEC_READ for
-    a fetch and QORE_GIT_WRITE_ACCESS for a push; one that it reaches over the network is checked against the network
-    policy of an active sandbox (see checkNetAccess()).  When no sandbox manager is active nothing is checked.
+    a fetch and QORE_GIT_WRITE_ACCESS for a push.  The connections to one that it reaches over the network are checked
+    by the module's stream when libgit2 makes them (see qore_git_stream_register()); where the stream is not
+    registered, such a remote is refused if the network is restricted.  When no sandbox manager is active nothing is
+    checked.
 
     A URL is local, as libgit2 selects its transport, if it starts with \c "file://" in any case, or if it has none
     of the prefixes of the network transports and it is a path: it starts with \c "/" or \c ".", has no \c ":", or
@@ -906,7 +763,25 @@ static bool checkRemoteAccess(git_repository* repo, const char* url, bool push, 
             return false;
         }
     }
-    return !network || checkNetAccess(url, xsink);
+    if (!network) {
+        return true;
+    }
+    // a connection uses the address that was checked: the module's stream checks every address when libgit2
+    // connects (see qore_git_stream_register())
+    if (qore_git_stream_registered()) {
+        return true;
+    }
+    // without the stream, git connections over the network are refused where the network is restricted
+#ifdef _QORE_HAS_SANDBOX_RESTRICTS_API
+    if (!smh->network().isRestricting()) {
+        return true;
+    }
+#endif
+    int major = 0, minor = 0, rev = 0;
+    git_libgit2_version(&major, &minor, &rev);
+    xsink->raiseException("NETWORK-ACCESS-DENIED", "git connections over the network are refused where the network "
+        "is restricted with libgit2 %d.%d.%d", major, minor, rev);
+    return false;
 }
 
 // --- Constructors ---
@@ -3145,7 +3020,8 @@ int QoreGitRepository::fetch(const char* remote_name, ExceptionSink* xsink) {
     }
 
     // sandbox pre-flight on the URL that libgit2 uses (after the insteadOf rewriting of git_remote_lookup()): the
-    // file-system policy for a local repository, the network policy (best-effort) for the resolved remote address
+    // file-system policy for a local repository; the connections to a network remote are checked when libgit2 makes
+    // them
     if (!checkRemoteAccess(m_repo, git_remote_url(remote), false, xsink)) {
         git_remote_free(remote);
         return -1;
@@ -3161,7 +3037,11 @@ int QoreGitRepository::fetch(const char* remote_name, ExceptionSink* xsink) {
     git_fetch_options_init(&opts, GIT_FETCH_OPTIONS_VERSION);
     opts.callbacks.transfer_progress = qore_git_transfer_progress_cb;
     opts.callbacks.payload = xsink;
+    // no proxy: a proxy of the repository's configuration or of the environment would reach the remote itself
+    opts.proxy_opts.type = GIT_PROXY_NONE;
 
+    // a connection that the sandbox refuses raises its exception in xsink
+    QoreGitStreamSinkHelper sink(xsink);
     rc = git_remote_fetch(remote, nullptr, &opts, "fetch");
     git_remote_free(remote);
     if (rc < 0) {
@@ -3196,7 +3076,8 @@ int QoreGitRepository::push(const char* remote_name, const char* refspec, Except
 
     // sandbox pre-flight on the URLs that libgit2 uses (after the rewriting of git_remote_lookup()): the push URL,
     // if any, that the transport connects to, and the URL whose repository the local transport writes; the
-    // file-system policy for a local repository, the network policy (best-effort) for the resolved remote address
+    // file-system policy for a local repository; the connections to a network remote are checked when libgit2 makes
+    // them
     if ((git_remote_pushurl(remote) && !checkRemoteAccess(m_repo, git_remote_pushurl(remote), true, xsink))
         || !checkRemoteAccess(m_repo, git_remote_url(remote), true, xsink)) {
         git_remote_free(remote);
@@ -3234,6 +3115,11 @@ int QoreGitRepository::push(const char* remote_name, const char* refspec, Except
     refspecs.strings = &rs_ptr;
     refspecs.count = 1;
 
+    // no proxy: a proxy of the repository's configuration or of the environment would reach the remote itself
+    opts.proxy_opts.type = GIT_PROXY_NONE;
+
+    // a connection that the sandbox refuses raises its exception in xsink
+    QoreGitStreamSinkHelper sink(xsink);
     rc = git_remote_push(remote, &refspecs, &opts);
     git_remote_free(remote);
     if (rc < 0) {

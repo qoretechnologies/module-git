@@ -203,7 +203,7 @@ string sub connect(string url) {
             {"remote.r.url": denied}), "fetch changed url " + mode);
         # a network remote is still checked against the network policy
         assertEq("NETWORK-ACCESS-DENIED", p.callFunction("fetch", getWorkRepo(p), "r",
-            "https://nonexistent.invalid/repo.git"), "fetch network " + mode);
+            "https://192.0.2.1/repo.git"), "fetch network " + mode);
         # the remotes in allowed locations
         foreach string url in (allowed, "file://" + allowed, readonly, "file://" + readonly,
                 getRelativePath(allowed)) {

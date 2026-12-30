@@ -422,15 +422,16 @@ class OwnConfigTest inherits QUnit::Test {
         f.close();
         string out = backquote(sprintf("HOME='%s/home' XDG_CONFIG_HOME='%s/home/none' '%s' '%s/home/s.q' '%s' "
             "\"$(cat '%s/home/code')\"", dir, dir, qore_bin, dir, path, dir));
+        # for sandboxed code the URL is the name of a host, which does not exist
         assertEq({
             "mine": "\"User\"",
             "lent": "null",
             "own": "null",
             "own, trusted caller": "null",
-            "fetch, made": "NETWORK-ACCESS-DENIED",
-            "fetch, virtual": "NETWORK-ACCESS-DENIED",
+            "fetch, made": "GIT-FETCH-ERROR",
+            "fetch, virtual": "GIT-FETCH-ERROR",
             "virtual": "null",
-            "fetch, own": "NETWORK-ACCESS-DENIED",
+            "fetch, own": "GIT-FETCH-ERROR",
             "fetch, mine": "\"fetched\"",
             # the user, not the repository, names the file with the patterns: the sandbox is not asked for it
             "reported, lent": "False",
