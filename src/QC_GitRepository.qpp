@@ -685,7 +685,8 @@ repo.deleteBranch("feature-x");
 
     @param name the branch name
 
-    @throw GIT-BRANCH-ERROR failed to delete branch (e.g., branch not found or is current)
+    @throw GIT-BRANCH-ERROR failed to delete branch (e.g., branch not found or is current, also in a linked working
+    tree)
     @throw GIT-REPOSITORY-ERROR repository has been closed
 */
 nothing GitRepository::deleteBranch(string name) [flags=NAMED_ARGS] {
@@ -704,7 +705,7 @@ repo.checkout("feature-x");
 
     @param ref the branch name, tag name, or commit SHA to checkout
 
-    @throw GIT-CHECKOUT-ERROR failed to checkout
+    @throw GIT-CHECKOUT-ERROR failed to checkout (e.g., the branch is checked out in another working tree)
     @throw GIT-REPOSITORY-ERROR repository has been closed
 */
 nothing GitRepository::checkout(string ref) [flags=NAMED_ARGS] {

@@ -2487,6 +2487,21 @@ int QoreGitRepository::checkout(const char* ref, ExceptionSink* xsink) {
         git_checkout_options_init(&opts, GIT_CHECKOUT_OPTIONS_VERSION);
         opts.checkout_strategy = GIT_CHECKOUT_SAFE;
 
+        std::string full_ref = std::string("refs/heads/") + ref;
+        git_reference* b = nullptr;
+        const bool is_branch = !git_reference_lookup(&b, m_repo, full_ref.c_str());
+        std::unique_ptr<git_reference, void(*)(git_reference*)> branch(b, git_reference_free);
+
+        // git_repository_set_head() refuses a branch that is checked out in another working tree: before any file is
+        // changed
+        if (is_branch && !git_repository_head_detached(m_repo) && !git_branch_is_head(b)
+            && git_branch_is_checked_out(b)) {
+            git_commit_free(commit);
+            xsink->raiseException("GIT-CHECKOUT-ERROR", "branch '%s' is checked out in another working tree of the "
+                "repository", ref);
+            return -1;
+        }
+
         if (!checkTreeChangeAccess(commit, "GIT-CHECKOUT-ERROR", xsink)) {
             git_commit_free(commit);
             return -1;
@@ -2498,18 +2513,18 @@ int QoreGitRepository::checkout(const char* ref, ExceptionSink* xsink) {
         }
 
         // Update HEAD
-        std::string full_ref = std::string("refs/heads/") + ref;
-        git_reference* existing = nullptr;
-        if (git_reference_lookup(&existing, m_repo, full_ref.c_str()) == 0) {
-            git_reference_free(existing);
+        if (is_branch) {
             rc = git_repository_set_head(m_repo, full_ref.c_str());
         } else {
             git_object* obj = nullptr;
-            git_revparse_single(&obj, m_repo, ref);
-            if (obj) {
+            rc = git_revparse_single(&obj, m_repo, ref);
+            if (!rc) {
                 rc = git_repository_set_head_detached(m_repo, git_object_id(obj));
                 git_object_free(obj);
             }
+        }
+        if (rc < 0) {
+            return git_raise_exception(xsink, "GIT-CHECKOUT-ERROR", rc, "failed to set HEAD");
         }
     }
 

@@ -39,6 +39,7 @@ public class GitBranchTest inherits QUnit::Test {
         m_tmpdir = sprintf("%s/qore-git-branch-test-%d", ENV.TMPDIR ?? "/tmp", getpid());
         mkdir(m_tmpdir, 0700);
         addTestCase("disk: branch operations", \testDiskBranches());
+        addTestCase("disk: a branch of another working tree", \testLinkedTreeBranch());
         addTestCase("disk: tag operations", \testDiskTags());
         addTestCase("virtual: branch operations", \testVirtualBranches());
         addTestCase("virtual: tag operations", \testVirtualTags());
@@ -65,6 +66,50 @@ public class GitBranchTest inherits QUnit::Test {
         repo.add("init.txt");
         repo.commit("Initial commit");
         return repo;
+    }
+
+    private static write_file(string path, string content) {
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(content);
+    }
+
+    #! A branch that is checked out in a linked working tree is refused before anything is changed
+    testLinkedTreeBranch() {
+        Git::GitRepository repo = setupDiskRepo();
+        string path = repo.workdir();
+        string main_branch = repo.currentBranch();
+        repo.createBranch("used");
+        repo.createBranch("free");
+        repo.checkout("used");
+        repo.writeFileString("init.txt", "used\n");
+        repo.commit("used");
+        repo.checkout(main_branch);
+
+        string tree = m_tmpdir + "/tree-" + string(rand());
+        string entry = path + "/.git/worktrees/w";
+        map mkdir($1), (tree, path + "/.git/worktrees", entry);
+        write_file(tree + "/.git", "gitdir: " + entry + "\n");
+        write_file(entry + "/gitdir", tree + "/.git\n");
+        write_file(entry + "/commondir", "../..\n");
+        write_file(entry + "/HEAD", "ref: refs/heads/used\n");
+
+        assertThrows("GIT-CHECKOUT-ERROR", "another working tree", \repo.checkout(), "used");
+        assertEq(main_branch, repo.currentBranch());
+        assertEq("initial\n", File::readTextFile(path + "/init.txt"));
+        assertThrows("GIT-BRANCH-ERROR", "linked repository", \repo.deleteBranch(), "used");
+        assertTrue(inlist("used", repo.branches()));
+
+        # other branches, and the commit itself, can be checked out
+        repo.checkout("free");
+        assertEq("free", repo.currentBranch());
+        repo.checkout(main_branch);
+        repo.deleteBranch("free");
+        repo.checkout(repo.lookupCommit("used").id);
+        assertEq("used\n", File::readTextFile(path + "/init.txt"));
+        # git allows it for a HEAD that names a commit
+        repo.checkout("used");
+        assertEq("used", repo.currentBranch());
     }
 
     private Git::GitRepository setupVirtualRepo() {
