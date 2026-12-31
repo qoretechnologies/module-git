@@ -707,7 +707,7 @@ repo.checkout("main");
 repo.checkout("feature-x");
     @endcode
 
-    @param ref the branch name, tag name, or commit SHA to checkout
+    @param ref the branch name, tag name, or commit SHA to checkout; a branch comes before a tag of the same name
 
     @throw GIT-CHECKOUT-ERROR failed to checkout (e.g., the branch is checked out in another working tree)
     @throw GIT-REPOSITORY-ERROR repository has been closed

@@ -864,6 +864,9 @@ static bool checkLinkedTrees(QoreSandboxManager* sm, git_repository* repo, Excep
     the common directory and that of every linked working tree, wherever it is, and reads its \c HEAD. A refusal does
     not name the place, which the calling code does not have to know. When no sandbox manager is active nothing is
     checked.
+
+    These are the only calls of the module that open them in libgit2 1.9.1 (all callers of
+    git_repository_foreach_worktree() were read); this must be repeated when the tested version of libgit2 is raised.
 */
 static bool checkLinkedTreesAccess(git_repository* repo, ExceptionSink* xsink) {
     QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
@@ -2592,117 +2595,90 @@ int QoreGitRepository::checkout(const char* ref, ExceptionSink* xsink) {
         return -1;
     }
 
+    // a branch comes first, as in git: git_revparse_single() finds a tag of the same name before it
+    const std::string full_ref = std::string("refs/heads/") + ref;
+    git_reference* b = nullptr;
+    const bool is_branch = !git_reference_lookup(&b, m_repo, full_ref.c_str());
+    std::unique_ptr<git_reference, void(*)(git_reference*)> branch(b, git_reference_free);
+
     // Resolve the ref to an object, then peel to a commit (handles annotated tags)
-    git_object* target = nullptr;
-    int rc = git_revparse_single(&target, m_repo, ref);
+    git_object* o = nullptr;
+    int rc = is_branch ? git_reference_peel(&o, b, GIT_OBJECT_COMMIT) : git_revparse_single(&o, m_repo, ref);
     if (rc < 0) {
         return git_raise_exception(xsink, "GIT-CHECKOUT-ERROR", rc, "failed to resolve reference");
     }
-
-    // Peel to commit (handles tag → commit, commit → commit)
-    git_object* peeled = nullptr;
-    rc = git_object_peel(&peeled, target, GIT_OBJECT_COMMIT);
-    git_object_free(target);
+    std::unique_ptr<git_object, void(*)(git_object*)> target(o, git_object_free);
+    o = nullptr;
+    rc = git_object_peel(&o, target.get(), GIT_OBJECT_COMMIT);
     if (rc < 0) {
         return git_raise_exception(xsink, "GIT-CHECKOUT-ERROR", rc,
             "failed to peel reference to commit");
     }
-
-    git_commit* commit = nullptr;
-    rc = git_commit_lookup(&commit, m_repo, git_object_id(peeled));
-    git_object_free(peeled);
-    if (rc < 0) {
-        return git_raise_exception(xsink, "GIT-CHECKOUT-ERROR", rc, "failed to look up commit");
-    }
+    std::unique_ptr<git_object, void(*)(git_object*)> commit(o, git_object_free);
+    git_commit* c = reinterpret_cast<git_commit*>(commit.get());
 
     if (m_virtual) {
         // Virtual mode: populate virtual tree from commit's tree
-        git_tree* tree = nullptr;
-        rc = git_commit_tree(&tree, commit);
-        git_commit_free(commit);
+        git_tree* t = nullptr;
+        rc = git_commit_tree(&t, c);
         if (rc < 0) {
             return git_raise_exception(xsink, "GIT-CHECKOUT-ERROR", rc, "failed to get commit tree");
         }
+        std::unique_ptr<git_tree, void(*)(git_tree*)> tree(t, git_tree_free);
 
-        m_virtual_tree.clear();
-        rc = populateVirtualTreeFromGitTree(tree, "", xsink);
-        git_tree_free(tree);
-        if (rc < 0) {
+        // if the checkout fails, the files stay those of HEAD
+        std::map<std::string, git_oid> old_tree;
+        old_tree.swap(m_virtual_tree);
+        if (populateVirtualTreeFromGitTree(t, "", xsink) < 0) {
+            old_tree.swap(m_virtual_tree);
             return -1;
         }
 
-        // Update HEAD to point to the ref
-        std::string full_ref = std::string("refs/heads/") + ref;
-        git_reference* existing = nullptr;
-        if (git_reference_lookup(&existing, m_repo, full_ref.c_str()) == 0) {
-            git_reference_free(existing);
-            // Set HEAD as symbolic ref to the branch
-            git_reference* new_head = nullptr;
-            git_reference_symbolic_create(&new_head, m_repo, "HEAD", full_ref.c_str(), 1, "checkout");
-            if (new_head) {
-                git_reference_free(new_head);
-            }
-        } else {
-            // Direct checkout to a commit (detached HEAD)
-            git_object* obj = nullptr;
-            git_revparse_single(&obj, m_repo, ref);
-            if (obj) {
-                git_repository_set_head_detached(m_repo, git_object_id(obj));
-                git_object_free(obj);
-            }
-        }
-    } else {
-        // Disk mode: checkout the working directory
-        git_checkout_options opts;
-        git_checkout_options_init(&opts, GIT_CHECKOUT_OPTIONS_VERSION);
-        opts.checkout_strategy = GIT_CHECKOUT_SAFE;
-
-        std::string full_ref = std::string("refs/heads/") + ref;
-        git_reference* b = nullptr;
-        const bool is_branch = !git_reference_lookup(&b, m_repo, full_ref.c_str());
-        std::unique_ptr<git_reference, void(*)(git_reference*)> branch(b, git_reference_free);
-
-        if (is_branch && !checkLinkedTreesAccess(m_repo, xsink)) {
-            git_commit_free(commit);
-            return -1;
-        }
-
-        // git_repository_set_head() refuses a branch that is checked out in another working tree: before any file is
-        // changed
-        if (is_branch && !git_repository_head_detached(m_repo) && !git_branch_is_head(b)
-            && git_branch_is_checked_out(b)) {
-            git_commit_free(commit);
-            xsink->raiseException("GIT-CHECKOUT-ERROR", "branch '%s' is checked out in another working tree of the "
-                "repository", ref);
-            return -1;
-        }
-
-        if (!checkTreeChangeAccess(commit, "GIT-CHECKOUT-ERROR", xsink)) {
-            git_commit_free(commit);
-            return -1;
-        }
-        rc = git_checkout_tree(m_repo, (git_object*)commit, &opts);
-        git_commit_free(commit);
-        if (rc < 0) {
-            return git_raise_exception(xsink, "GIT-CHECKOUT-ERROR", rc, "failed to checkout tree");
-        }
-
-        // Update HEAD
+        // Update HEAD to point to the branch, or to the commit (detached HEAD)
         if (is_branch) {
-            rc = git_repository_set_head(m_repo, full_ref.c_str());
+            git_reference* new_head = nullptr;
+            rc = git_reference_symbolic_create(&new_head, m_repo, "HEAD", full_ref.c_str(), 1, "checkout");
+            git_reference_free(new_head);
         } else {
-            git_object* obj = nullptr;
-            rc = git_revparse_single(&obj, m_repo, ref);
-            if (!rc) {
-                rc = git_repository_set_head_detached(m_repo, git_object_id(obj));
-                git_object_free(obj);
-            }
+            rc = git_repository_set_head_detached(m_repo, git_object_id(commit.get()));
         }
         if (rc < 0) {
+            old_tree.swap(m_virtual_tree);
             return git_raise_exception(xsink, "GIT-CHECKOUT-ERROR", rc, "failed to set HEAD");
         }
+        return 0;
     }
 
+    // Disk mode: checkout the working directory
+    if (is_branch && !checkLinkedTreesAccess(m_repo, xsink)) {
+        return -1;
+    }
+
+    // git_repository_set_head() refuses a branch that is checked out in another working tree: before any file is
+    // changed
+    if (is_branch && !git_repository_head_detached(m_repo) && !git_branch_is_head(b) && git_branch_is_checked_out(b)) {
+        xsink->raiseException("GIT-CHECKOUT-ERROR", "branch '%s' is checked out in another working tree of the "
+            "repository", ref);
+        return -1;
+    }
+
+    if (!checkTreeChangeAccess(c, "GIT-CHECKOUT-ERROR", xsink)) {
+        return -1;
+    }
+    git_checkout_options opts;
+    git_checkout_options_init(&opts, GIT_CHECKOUT_OPTIONS_VERSION);
+    opts.checkout_strategy = GIT_CHECKOUT_SAFE;
+    rc = git_checkout_tree(m_repo, commit.get(), &opts);
+    if (rc < 0) {
+        return git_raise_exception(xsink, "GIT-CHECKOUT-ERROR", rc, "failed to checkout tree");
+    }
+
+    // Update HEAD
+    rc = is_branch ? git_repository_set_head(m_repo, full_ref.c_str())
+        : git_repository_set_head_detached(m_repo, git_object_id(commit.get()));
+    if (rc < 0) {
+        return git_raise_exception(xsink, "GIT-CHECKOUT-ERROR", rc, "failed to set HEAD");
+    }
     return 0;
 }
 

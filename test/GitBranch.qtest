@@ -40,8 +40,10 @@ public class GitBranchTest inherits QUnit::Test {
         mkdir(m_tmpdir, 0700);
         addTestCase("disk: branch operations", \testDiskBranches());
         addTestCase("disk: a branch of another working tree", \testLinkedTreeBranch());
+        addTestCase("disk: a branch and a tag with one name", \testDiskSameName());
         addTestCase("disk: tag operations", \testDiskTags());
         addTestCase("virtual: branch operations", \testVirtualBranches());
+        addTestCase("virtual: a branch and a tag with one name", \testVirtualSameName());
         addTestCase("virtual: tag operations", \testVirtualTags());
         addTestCase("virtual: checkout populates tree", \testVirtualCheckout());
         set_return_value(main());
@@ -75,6 +77,72 @@ public class GitBranchTest inherits QUnit::Test {
     }
 
     #! A branch that is checked out in a linked working tree is refused before anything is changed
+    #! checkout() takes the branch if a tag has the same name, as git does
+    testDiskSameName() {
+        Git::GitRepository repo = setupDiskRepo();
+        string main_branch = repo.currentBranch();
+        repo.createTag("both");
+        repo.createTag("annotated", "a tag");
+        map repo.createBranch($1), ("both", "annotated");
+        foreach string name in ("both", "annotated") {
+            repo.checkout("refs/heads/" + name);
+            repo.checkout(name);
+            repo.writeFileString("init.txt", name + " branch\n");
+            string id = repo.commit(name);
+            repo.checkout(main_branch);
+
+            repo.checkout(name);
+            assertEq(name, repo.currentBranch(), name);
+            assertEq(name + " branch\n", File::readTextFile(repo.workdir() + "/init.txt"), name);
+            assertEq({}, repo.status(), name);
+            assertEq(id, repo.headCommitId(), name);
+
+            # the tag by its full name
+            repo.checkout("refs/tags/" + name);
+            assertNothing(repo.currentBranch(), name);
+            assertEq("initial\n", File::readTextFile(repo.workdir() + "/init.txt"), name);
+            repo.checkout(main_branch);
+        }
+        # a tag without a branch of its name
+        repo.createTag("alone", "a tag");
+        repo.checkout("alone");
+        assertNothing(repo.currentBranch());
+        assertThrows("GIT-CHECKOUT-ERROR", \repo.checkout(), "none");
+        assertEq("initial\n", File::readTextFile(repo.workdir() + "/init.txt"));
+    }
+
+    testVirtualSameName() {
+        Git::GitRepository repo = Git::GitRepository::createVirtual();
+        repo.writeFileString("init.txt", "initial\n");
+        repo.commit("first");
+        string first = repo.headCommitId();
+        string main_branch = repo.currentBranch();
+        repo.createTag("both");
+        repo.createBranch("both");
+        repo.checkout("refs/heads/both");
+        repo.checkout("both");
+        repo.writeFileString("init.txt", "branch\n");
+        repo.commit("second");
+        string second = repo.headCommitId();
+        repo.checkout(main_branch);
+        assertEq("initial\n", repo.readFileString("init.txt"));
+
+        repo.checkout("both");
+        assertEq("both", repo.currentBranch());
+        assertEq("branch\n", repo.readFileString("init.txt"));
+        assertEq(second, repo.headCommitId());
+
+        repo.checkout("refs/tags/both");
+        assertNothing(repo.currentBranch());
+        assertEq(first, repo.headCommitId());
+        assertEq("initial\n", repo.readFileString("init.txt"));
+
+        # a refused checkout changes nothing
+        assertThrows("GIT-CHECKOUT-ERROR", \repo.checkout(), "none");
+        assertEq(first, repo.headCommitId());
+        assertEq("initial\n", repo.readFileString("init.txt"));
+    }
+
     testLinkedTreeBranch() {
         Git::GitRepository repo = setupDiskRepo();
         string path = repo.workdir();
