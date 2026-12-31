@@ -15,6 +15,10 @@
     - every operation that writes to a repository needs the rights to read, write, create and delete in its working
       tree and its git directories, wherever they are; opening it needs the right to read them (see
       @ref gitrepository_access)
+    - \c deleteBranch(), and \c checkout() of a branch, need the right to read the git directories of the linked working
+      trees of the repository as well
+    - \c checkout() takes the branch if a tag has the same name, and refuses a branch that another working tree has
+      checked out
     - \c getStatus() needs the right to read each file of the working tree that it reports
     - repository paths are normalized: \c "." and empty components are removed
     - a path in a repository can have up to 4096 bytes

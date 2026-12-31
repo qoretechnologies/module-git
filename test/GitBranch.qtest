@@ -76,7 +76,6 @@ public class GitBranchTest inherits QUnit::Test {
         f.write(content);
     }
 
-    #! A branch that is checked out in a linked working tree is refused before anything is changed
     #! checkout() takes the branch if a tag has the same name, as git does
     testDiskSameName() {
         Git::GitRepository repo = setupDiskRepo();
@@ -143,6 +142,7 @@ public class GitBranchTest inherits QUnit::Test {
         assertEq("initial\n", repo.readFileString("init.txt"));
     }
 
+    #! A branch that is checked out in a linked working tree is refused before anything is changed
     testLinkedTreeBranch() {
         Git::GitRepository repo = setupDiskRepo();
         string path = repo.workdir();
