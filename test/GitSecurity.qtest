@@ -150,7 +150,18 @@ public class GitSecurityTest inherits QUnit::Test {
     }
 
     private testInMemoryNoDisk() {
-        string base = ENV.TMPDIR ?? "/tmp";
+        # a folder of its own, as other tests can create and remove such directories in the common one at the same time
+        TmpDir temp();
+        string base = temp.path;
+        *string common = getenv("TMPDIR");
+        setenv("TMPDIR", base);
+        on_exit {
+            if (exists common) {
+                setenv("TMPDIR", common);
+            } else {
+                unsetenv("TMPDIR");
+            }
+        }
         int before = glob(base + "/qore-git-virt-*").size();
 
         Git::GitRepository repo = Git::GitRepository::createVirtual();
@@ -166,6 +177,9 @@ public class GitSecurityTest inherits QUnit::Test {
 
         int after = glob(base + "/qore-git-virt-*").size();
         assertEq(before, after, "createVirtual created no temp directory on disk");
+        # the first remote moves the repository to the disk, so this is the place that was looked at
+        repo.addRemote("origin", "https://git.invalid/repo.git");
+        assertEq(before + 1, glob(base + "/qore-git-virt-*").size(), "the directory is made here once it is needed");
     }
 
     private testMigrationOnAddRemote() {

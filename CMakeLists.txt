@@ -67,6 +67,7 @@ set(CPP_SRC
     src/QoreGitRepository.cpp
     src/QoreGitMemoryODB.cpp
     src/QoreGitMemoryRefDB.cpp
+    src/QoreGitStream.cpp
 )
 
 qore_wrap_qpp_value(QPP_SOURCES DOXLIST _dox_src METALIST QPP_META_SRC ${QPP_SRC})

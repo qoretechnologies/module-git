@@ -7,5 +7,19 @@
     - a connection that a host lends to restricted code opens the repository of the URL that the host gave it
     - local and \c file:// remotes are checked against the file-system policy of the sandbox in fetch, push, pull
       and connectRemote()
+    - with a sandbox, a git connection uses the address that was checked: every connection of fetch, push, pull and
+      connectRemote() (over http, https, git and ssh, and to the host of a redirect) looks the host up once, checks
+      every address and connects only to a checked one; no proxy is used; with a libgit2 release that the module was
+      not verified with, git connections over the network are refused where the network is restricted, and so are
+      connections over SSH if libgit2 starts the \c ssh program for them
+    - every operation that writes to a repository needs the rights to read, write, create and delete in its working
+      tree and its git directories, wherever they are; opening it needs the right to read them (see
+      @ref gitrepository_access)
+    - \c deleteBranch(), and \c checkout() of a branch, need the right to read the git directories of the linked working
+      trees of the repository as well
+    - \c checkout() takes the branch if a tag has the same name, and refuses a branch that another working tree has
+      checked out
+    - \c getStatus() needs the right to read each file of the working tree that it reports
     - repository paths are normalized: \c "." and empty components are removed
+    - a path in a repository can have up to 4096 bytes
 */

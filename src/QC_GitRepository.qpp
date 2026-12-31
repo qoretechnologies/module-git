@@ -211,6 +211,44 @@ printf("HEAD: %s\n", repo.headCommitId());
     Both modes share the virtual filesystem API (@ref writeFile(), @ref readFile(),
     @ref deleteFile(), @ref listFiles()) for manipulating file content.
 
+    @section gitrepository_access File-System Policy
+    When a @ref Qore::SandboxManager "SandboxManager" is active, a disk-backed repository is used as the file-system
+    policy of the calling code allows:
+    - opening a repository needs the right to read its working tree, its git directory, the common directory of a
+      linked working tree and the object directories of its alternates, wherever they are
+    - a repository that is open can be read if the policy of the caller allows its configuration files and its
+      alternates to be read, which can change after the opening
+    - every operation that writes needs the rights to read, write, create and delete in the working tree, the git
+      directory and the common directory: @ref add(), @ref addRemote(), @ref checkout(), @ref commit(),
+      @ref configSet(), @ref createBranch(), @ref createTag(), @ref deleteBranch(), @ref deleteFile(),
+      @ref deleteTag(), @ref fetch(), @ref merge(), @ref pull(), @ref push(), @ref removeRemote(), @ref stash(),
+      @ref stashPop(), @ref unstage(), @ref writeFile() and @ref writeFileString(); @ref init() needs the rights to
+      write and create, and all of them if the git directory is there already and not empty
+    - symbolic links in these directories count with the place that they lead to, and what is in a directory that a link
+      leads to is checked as well; the \c hooks, \c lfs and \c modules directories are not used; a directory that
+      cannot be read raises \c GIT-REPOSITORY-ERROR; in the \c objects directory, a link below its subdirectories
+      (a link in place of a single object or pack file) is not checked and is followed when the object is read
+    - @ref deleteBranch(), and @ref checkout() of a branch, look at the linked working trees of the repository, as a
+      branch that is checked out in one of them is refused: they need the right to read the git directories of all of
+      them, wherever they are
+    - @ref checkout(), a fast-forward @ref merge(), @ref stash() and @ref stashPop() also need these rights for each
+      file that they change, and @ref add() needs the right to read the file
+
+    The policy is that of the code that makes the call, also with a repository object that it was lent. An operation
+    that is not allowed raises \c FILESYSTEM-ACCESS-DENIED before anything is changed. The temporary directory of a
+    virtual repository is not subject to the policy.
+
+    A repository that sandboxed code opens or makes has the configuration of its own file only, without the files of
+    the user and of the host, and that of \c config.worktree is not used, so \c user.name and \c user.email must be
+    set there for @ref commit(). libgit2 cannot read a configuration file without the files that it includes,
+    therefore every call raises \c GIT-CONFIG-ERROR if the file, or the \c .gitmodules file, has an \c include or
+    \c includeIf section. \c core.excludesFile and \c core.attributesFile must name files that the policy allows to read,
+    and a repository with \c core.sshCommand cannot be used with a remote over SSH. Without \c core.excludesFile and
+    \c core.attributesFile, libgit2 uses the patterns in the \c ignore and \c attributes files of the user running the
+    process; they only decide which files are ignored and how line ends are written. In a sandbox @ref configGet()
+    returns what the repository's own file has, also with a repository object that it was lent, and @ref configSet()
+    cannot include files.
+
     @since git 1.0
 */
 qclass GitRepository [arg=QoreGitRepository* repo; ns=Qore::Git; dom=FILESYSTEM,NETWORK; flags=final];
@@ -224,6 +262,7 @@ GitRepository repo("/path/to/repo");
     @param path the path to the git repository (or any path within the working directory)
 
     @throw GIT-REPOSITORY-OPEN-ERROR failed to open repository
+    @throw FILESYSTEM-ACCESS-DENIED a part of the repository may not be read; see @ref gitrepository_access
 */
 GitRepository::constructor(string path) [flags=NAMED_ARGS] {
     ReferenceHolder<QoreGitRepository> repo(new QoreGitRepository(path->c_str(), xsink), xsink);
@@ -245,6 +284,7 @@ GitRepository repo = GitRepository::init("/path/to/new/repo");
     @return a new GitRepository object
 
     @throw GIT-REPOSITORY-INIT-ERROR failed to initialize repository
+    @throw FILESYSTEM-ACCESS-DENIED the place may not be written; see @ref gitrepository_access
 */
 static GitRepository GitRepository::init(string path, *bool bare) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     ReferenceHolder<QoreGitRepository> repo(new QoreGitRepository(path->c_str(), bare, xsink), xsink);
@@ -576,6 +616,8 @@ for (hash<auto> i in (status.pairIterator())) {
 
     @throw GIT-STATUS-ERROR failed to get status
     @throw GIT-REPOSITORY-ERROR repository has been closed
+    @throw FILESYSTEM-ACCESS-DENIED a changed or untracked file is in a place that the file-system policy of the
+    sandbox does not allow to read
 
     @see @ref Qore::Git::GIT_STATUS_INDEX_NEW, @ref Qore::Git::GIT_STATUS_WT_MODIFIED,
     @ref git_status_flags
@@ -594,7 +636,8 @@ repo.configSet("user.email", "john@example.com");
     @param key the configuration key
     @param value the configuration value
 
-    @throw GIT-CONFIG-ERROR failed to set config value
+    @throw GIT-CONFIG-ERROR failed to set config value, or sandboxed code includes another file; see
+        @ref gitrepository_access
     @throw GIT-REPOSITORY-ERROR repository has been closed
 */
 nothing GitRepository::configSet(string key, string value) [flags=NAMED_ARGS] {
@@ -609,7 +652,8 @@ nothing GitRepository::configSet(string key, string value) [flags=NAMED_ARGS] {
 
     @param key the configuration key
 
-    @return the configuration value, or @ref nothing if not found
+    @return the configuration value, or @ref nothing if not found; in a sandbox the one of the repository's own file
+        (see @ref gitrepository_access)
 
     @throw GIT-CONFIG-ERROR failed to get config value
     @throw GIT-REPOSITORY-ERROR repository has been closed
@@ -645,7 +689,8 @@ repo.deleteBranch("feature-x");
 
     @param name the branch name
 
-    @throw GIT-BRANCH-ERROR failed to delete branch (e.g., branch not found or is current)
+    @throw GIT-BRANCH-ERROR failed to delete branch (e.g., branch not found or is current, also in a linked working
+    tree)
     @throw GIT-REPOSITORY-ERROR repository has been closed
 */
 nothing GitRepository::deleteBranch(string name) [flags=NAMED_ARGS] {
@@ -662,9 +707,9 @@ repo.checkout("main");
 repo.checkout("feature-x");
     @endcode
 
-    @param ref the branch name, tag name, or commit SHA to checkout
+    @param ref the branch name, tag name, or commit SHA to checkout; a branch comes before a tag of the same name
 
-    @throw GIT-CHECKOUT-ERROR failed to checkout
+    @throw GIT-CHECKOUT-ERROR failed to checkout (e.g., the branch is checked out in another working tree)
     @throw GIT-REPOSITORY-ERROR repository has been closed
 */
 nothing GitRepository::checkout(string ref) [flags=NAMED_ARGS] {
@@ -898,14 +943,13 @@ repo.fetch("upstream");      # fetch from named remote
     sandboxed code was lent.  A location that the sandboxed code changes while the operation runs (a directory
     replaced by a symbolic link after the check) is not covered.
 
-    @note When a @ref Qore::SandboxManager "SandboxManager" is active, a
-    best-effort pre-flight check resolves the remote host and validates each
-    address against the network security policy (SSRF / private-network /
-    cloud-metadata blocking) before connecting. This is advisory: libgit2
-    performs its own independent resolution and connection, so DNS rebinding
-    between the check and the connect, HTTP redirects, and proxies are not
-    covered. Coarse all-or-nothing control is always enforced via the
-    @c NETWORK functional domain.
+    @note When a @ref Qore::SandboxManager "SandboxManager" governs the calling code, a connection uses the address
+    that was checked: each connection that libgit2 makes (to the remote, over every network transport, and to the
+    host of a redirect) looks the host up once, checks every address against the network policy of the sandbox, and
+    connects only to a checked address; one denied address refuses the connection.  No proxy is used.  This needs a
+    libgit2 release that the module was verified with; with another one, git connections over the network are
+    refused where the network is restricted. The same goes for connections over SSH if libgit2 starts the \c ssh program
+    for them or does not say that it makes them itself (it can say it from release 1.9 on).
 */
 nothing GitRepository::fetch(*string remote) [dom=NETWORK;flags=NAMED_ARGS] {
     repo->fetch(remote ? remote->c_str() : nullptr, xsink);
@@ -929,8 +973,7 @@ repo.push("origin", "refs/heads/main:refs/heads/main");  # explicit refspec
     active @ref Qore::SandboxManager "SandboxManager" does not allow to be read, written, created and deleted (see
     @ref GitRepository::fetch() "fetch()")
 
-    @note See @ref GitRepository::fetch() "fetch()" for details on the
-    best-effort network sandbox pre-flight check.
+    @note See @ref GitRepository::fetch() "fetch()" for the checks of the connections of a push.
 */
 nothing GitRepository::push(*string remote, *string refspec) [dom=NETWORK;flags=NAMED_ARGS] {
     repo->push(remote ? remote->c_str() : nullptr,

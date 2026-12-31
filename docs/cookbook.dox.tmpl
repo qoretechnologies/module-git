@@ -115,7 +115,8 @@
     code, its location must be allowed by the file-system policy of the sandbox (read access for a fetch, a pull and
     @ref Qore::Git::GitRepository::connectRemote() "connectRemote()", read, write, create and delete access for a
     push), or the operation is refused with \c FILESYSTEM-ACCESS-DENIED before the remote is opened (see
-    @ref Qore::Git::GitRepository::fetch() "fetch()").
+    @ref Qore::Git::GitRepository::fetch() "fetch()"). The repository itself needs all four rights for each operation
+    that writes to it, a fetch and a push included; see @ref gitrepository_access.
 
     @section gitcookbookmerge Merge with Conflict Resolution
 

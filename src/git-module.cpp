@@ -27,6 +27,7 @@
 
 #include "git-module.h"
 #include "QC_GitRepository.h"
+#include "QoreGitStream.h"
 
 #include <ftw.h>
 #include <set>
@@ -117,6 +118,8 @@ DLLLOCAL int git_raise_exception(ExceptionSink* xsink, const char* err, int rc, 
 static void git_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) {
     // initialize libgit2
     git_libgit2_init();
+    // connections use the address that was checked (where the libgit2 release allows it)
+    qore_git_stream_register();
 
     // QPP declarations provide both runtime constants and API documentation.
     init_git_constants(gitns);
@@ -145,5 +148,6 @@ static void git_module_delete() {
     gitns.clear(nullptr);
 #endif
     qore_git_cleanup_all_tempdirs();
+    qore_git_stream_unregister();
     git_libgit2_shutdown();
 }

@@ -1,0 +1,172 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SPDX-License-Identifier: MIT
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires Util
+%requires FsUtil
+%requires git
+
+%exec-class ConnectionAddressesTest
+
+#! With a sandbox, a git connection uses the address that was checked
+/** A stand-in for the host name lookup (connection-addresses/answers.c) gives each name a list of answers, one per
+    lookup; peers listen on loopback addresses and answer like a server that has no repository.  No name server and
+    no git server outside the test are used.  Each case runs in a process of its own (connection-addresses/child.q)
+    with the stand-in preloaded.
+*/
+public class ConnectionAddressesTest inherits QUnit::Test {
+    private {
+        TmpDir dir();
+        string module_dir;
+        int case_no = 0;
+
+        #! the names of the execution modes for the children
+        const Modes = {
+            int(EM_AST): "ast",
+            int(EM_IR): "ir",
+            int(EM_JIT): "jit",
+            int(EM_TIERED): "tiered",
+        };
+
+        const Dir = get_script_dir() + DirSep + "connection-addresses";
+
+        #! the answers of the stand-in: names whose address changes after the first lookup, a name with an address
+        #! that the policies deny, and names with a fixed address
+        const Answers = (
+            "http.test=127.0.0.1|127.0.0.3",
+            "https.test=127.0.0.1|127.0.0.3",
+            "git.test=127.0.0.1|127.0.0.3",
+            "ssh.test=127.0.0.1|127.0.0.3",
+            "change.test=127.0.0.1|127.0.0.3",
+            "second.test=127.0.0.1|127.0.0.3",
+            "mixed.test=127.0.0.1,127.0.0.3",
+            "same.test=127.0.0.1",
+            "deny.test=127.0.0.3",
+        ).join(";");
+    }
+
+    constructor() : QUnit::Test("ConnectionAddressesTest", "1.0", \ARGV) {
+        module_dir = (dirname(get_module_hash().git.filename), ENV.QORE_MODULE_DIR ?? "").join(":");
+        addTestCase("every transport connects to the checked address", \testTransports());
+        addTestCase("a push and connectRemote()", \testPush());
+        addTestCase("every address of a name must be allowed", \testOneDenied());
+        addTestCase("a host name rule", \testNameAllowed());
+        addTestCase("redirects", \testRedirect());
+        addTestCase("no proxy", \testProxy());
+        addTestCase("unrestricted connections", \testUnrestricted());
+        addTestCase("a libgit2 release that was not verified", \testFallback());
+        addTestCase("a libgit2 that starts the ssh program", \testSshProgram());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        if (PlatformOS != "Linux") {
+            return;
+        }
+        int rc;
+        string out = backquote(sprintf("cc -shared -fPIC -o %s/answers.so %s/answers.c -ldl -lpthread 2>&1",
+            dir.path, Dir), \rc);
+        assertEq(0, rc, "the stand-in for the lookup is compiled: " + out);
+    }
+
+    #! runs a case in a child process and compares its result
+    private check(string name, hash<auto> expected, *int expected_lookups, *string version,
+            *string ssh_backend) {
+        if (PlatformOS != "Linux") {
+            testSkip("the stand-in for the lookup needs Linux");
+        }
+        string lookups = sprintf("%s/lookups-%d", dir.path, ++case_no);
+        int rc;
+        string out = backquote(sprintf("GIT_TEST_ANSWERS='%s' GIT_TEST_LOOKUPS=%s %s%sLD_PRELOAD=%s/answers.so "
+            "QORE_MODULE_DIR='%s' timeout -k 5 120 %s -b --exec-mode=%s %s/child.q %s 2>&1",
+            Answers, lookups, version ? "GIT_TEST_LIBGIT2_VERSION=" + version + " " : "",
+            ssh_backend ? "GIT_TEST_SSH_BACKEND=" + ssh_backend + " " : "", dir.path, module_dir,
+            QORE_ARGV[0], Modes{int((new Program(PO_MODERN)).getExecMode())}, Dir, name), \rc);
+        assertEq(sprintf("RESULT %y\n", expected), out, name);
+        assertEq(0, rc, name + ": exit code");
+        if (exists expected_lookups) {
+            assertEq(expected_lookups, is_file(lookups)
+                ? (select ReadOnlyFile::readTextFile(lookups).split("\n"), $1 != "").size()
+                : 0,
+                name + ": lookups");
+        }
+    }
+
+    testTransports() {
+        # each name is looked up once, for the check, and the connection uses that address
+        hash<auto> pinned = {"denied": False, "accepted": (1, 0)};
+        check("transports", {"http": pinned, "https": pinned, "git": pinned, "ssh": pinned}, 4);
+    }
+
+    testPush() {
+        check("push", {"push": False, "push_accepted": {"p1": 1, "p3": 0}, "push_refused": "NETWORK-ACCESS-DENIED",
+            "connect": False, "connect_accepted": {"p1": 2, "p3": 0}}, 3);
+    }
+
+    testOneDenied() {
+        check("one-denied", {"err": "NETWORK-ACCESS-DENIED", "accepted": (0, 0)}, 1);
+    }
+
+    testNameAllowed() {
+        check("name-allowed", {"name": False, "literal": "NETWORK-ACCESS-DENIED", "accepted": 1}, 1);
+    }
+
+    testRedirect() {
+        check("redirect", {"denied": {"err": "NETWORK-ACCESS-DENIED", "accepted": (1, 0)}, "allowed": (1, 1)});
+    }
+
+    testProxy() {
+        check("proxy", {"denied": False, "accepted": (1, 0), "push_denied": False, "all": (3, 0),
+            "https": {"fetch": (1, 0), "push": (2, 0), "denied": False},
+            "https_all": {"fetch": (3, 0), "push": (4, 0), "denied": False}});
+    }
+
+    testUnrestricted() {
+        hash<auto> ok = {"denied": False, "requests": 1};
+        check("unrestricted", {"none": ok, "open": ok, "bind denied": ok, "capability": ok});
+    }
+
+    testSshProgram() {
+        int rc;
+        string version = trim(backquote("pkg-config --modversion libgit2 2>/dev/null", \rc));
+        if (rc || version !~ /^1\.(9|[1-9][0-9])\./) {
+            testSkip("libgit2 says from release 1.9 on how it connects with SSH");
+        }
+        check("ssh-program", {
+            "ssh://same.test:P/x.git": True,
+            "same.test:x.git": True,
+            "SSH+git://same.test:P/x.git": True,
+            "accepted": 0,
+            "http": {"denied": False, "requests": 1},
+            "open": False,
+        }, NOTHING, NOTHING, "exec");
+    }
+
+    testFallback() {
+        hash<auto> expected = {
+            "http://same.test:P/x.git": True,
+            "ssh://same.test:P/x.git": True,
+            "git://same.test:P/x.git": True,
+            "https://same.test:P/x.git": True,
+            "same.test:x.git": True,
+            "accepted": 0,
+            "open": {"denied": False, "requests": 1},
+            "local": "none",
+        };
+        # another minor release, and a release of the minor release that the module was built with that is not in
+        # the verified list
+        check("fallback", expected, NOTHING, "1.99.0");
+        int rc;
+        string version = trim(backquote("pkg-config --modversion libgit2 2>/dev/null", \rc));
+        *list<string> parts = (version =~ x/^([0-9]+)\.([0-9]+)\./);
+        if (rc || !parts) {
+            testSkip("the version of the libgit2 headers is not known (pkg-config libgit2)");
+        }
+        check("fallback", expected, NOTHING, sprintf("%s.%s.99", parts[0], parts[1]));
+    }
+}
